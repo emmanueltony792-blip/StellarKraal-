@@ -4,6 +4,8 @@ import { rules } from "./alertRules";
 import { pool } from "./connectionPool";
 import logger from "./logger";
 import { getCorrelationId } from "./correlationContext";
+import { getAccountFromHorizon, isHorizonConfigured } from "./horizonClient";
+import { timeContractRpc } from "../metrics";
 
 /**
  * Circuit breaker options:
@@ -33,7 +35,34 @@ const rpcMethods = {
   getAccount: async (address: string) => {
     const correlationId = getCorrelationId();
     logger.debug("RPC getAccount", { address, correlationId });
-    return pool.run((server) => server.getAccount(address));
+
+    try {
+      return await pool.run((server) => server.getAccount(address));
+    } catch (error) {
+      // Try Horizon as fallback if Soroban RPC fails and Horizon is configured
+      if (isHorizonConfigured()) {
+        logger.info("Soroban RPC getAccount failed, trying Horizon fallback", {
+          address,
+          correlationId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+
+        try {
+          return await getAccountFromHorizon(address);
+        } catch (horizonError) {
+          logger.error("Both Soroban RPC and Horizon failed for getAccount", {
+            address,
+            correlationId,
+            sorobanError: error instanceof Error ? error.message : String(error),
+            horizonError: horizonError instanceof Error ? horizonError.message : String(horizonError),
+          });
+          throw error; // Re-throw original Soroban error
+        }
+      }
+
+      // No fallback available, re-throw original error
+      throw error;
+    }
   },
 
   prepareTransaction: async (tx: any) => {
@@ -58,6 +87,18 @@ const rpcMethods = {
     const correlationId = getCorrelationId();
     logger.debug("RPC getTransaction", { hash, correlationId });
     return pool.run((server) => server.getTransaction(hash));
+  },
+
+  sendTransaction: async (tx: any) => {
+    const correlationId = getCorrelationId();
+    logger.debug("RPC sendTransaction", { correlationId });
+    return pool.run((server) => server.sendTransaction(tx));
+  },
+
+  getEvents: async (request: any) => {
+    const correlationId = getCorrelationId();
+    logger.debug("RPC getEvents", { correlationId });
+    return pool.run((server) => server.getEvents(request));
   },
 };
 
@@ -84,6 +125,14 @@ const getTransactionBreaker = new CircuitBreaker(
   rpcMethods.getTransaction,
   circuitBreakerOptions
 );
+const sendTransactionBreaker = new CircuitBreaker(
+  rpcMethods.sendTransaction,
+  circuitBreakerOptions
+);
+const getEventsBreaker = new CircuitBreaker(
+  rpcMethods.getEvents,
+  circuitBreakerOptions
+);
 
 // Circuit breaker event logging + alerting
 [
@@ -92,6 +141,8 @@ const getTransactionBreaker = new CircuitBreaker(
   simulateTransactionBreaker,
   getHealthBreaker,
   getTransactionBreaker,
+  sendTransactionBreaker,
+  getEventsBreaker,
 ].forEach((breaker) => {
   breaker.on("open", () => {
     logger.error("Circuit breaker opened", { breaker: breaker.name, correlationId: getCorrelationId() });
@@ -122,11 +173,20 @@ const getTransactionBreaker = new CircuitBreaker(
  * RPC client with circuit breaker and retry logic
  */
 export const rpcClient = {
-  getAccount: (address: string) => getAccountBreaker.fire(address),
-  prepareTransaction: (tx: any) => prepareTransactionBreaker.fire(tx),
-  simulateTransaction: (tx: any) => simulateTransactionBreaker.fire(tx),
-  getHealth: () => getHealthBreaker.fire(),
-  getTransaction: (hash: string) => getTransactionBreaker.fire(hash),
+  // Every call is timed into the contract_rpc_duration_seconds histogram.
+  getAccount: (address: string) =>
+    timeContractRpc("getAccount", () => getAccountBreaker.fire(address)),
+  prepareTransaction: (tx: any) =>
+    timeContractRpc("prepareTransaction", () => prepareTransactionBreaker.fire(tx)),
+  simulateTransaction: (tx: any) =>
+    timeContractRpc("simulateTransaction", () => simulateTransactionBreaker.fire(tx)),
+  getHealth: () => timeContractRpc("getHealth", () => getHealthBreaker.fire()),
+  getTransaction: (hash: string) =>
+    timeContractRpc("getTransaction", () => getTransactionBreaker.fire(hash)),
+  sendTransaction: (tx: any) =>
+    timeContractRpc("sendTransaction", () => sendTransactionBreaker.fire(tx)),
+  getEvents: (request: any) =>
+    timeContractRpc("getEvents", () => getEventsBreaker.fire(request)),
 
   /**
    * Get circuit breaker states for health check.
@@ -138,6 +198,8 @@ export const rpcClient = {
     simulateTransaction: simulateTransactionBreaker.opened ? "open" : "closed",
     getHealth: getHealthBreaker.opened ? "open" : "closed",
     getTransaction: getTransactionBreaker.opened ? "open" : "closed",
+    sendTransaction: sendTransactionBreaker.opened ? "open" : "closed",
+    getEvents: getEventsBreaker.opened ? "open" : "closed",
   }),
 
   /**
@@ -150,7 +212,9 @@ export const rpcClient = {
       !prepareTransactionBreaker.opened &&
       !simulateTransactionBreaker.opened &&
       !getHealthBreaker.opened &&
-      !getTransactionBreaker.opened
+      !getTransactionBreaker.opened &&
+      !sendTransactionBreaker.opened &&
+      !getEventsBreaker.opened
     );
   },
 };

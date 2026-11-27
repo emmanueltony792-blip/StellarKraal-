@@ -1,5 +1,4 @@
-import { render, screen } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import { render, screen, fireEvent } from '@testing-library/react';
 import { axe, toHaveNoViolations } from 'jest-axe';
 import Navbar from '../components/Navbar';
 
@@ -8,6 +7,25 @@ expect.extend(toHaveNoViolations);
 // Mock next/navigation
 jest.mock('next/navigation', () => ({
   usePathname: () => '/dashboard',
+  useRouter: () => ({ push: jest.fn(), replace: jest.fn() }),
+}));
+
+// Hooks that talk to the network or wallet are stubbed out.
+jest.mock('@/hooks/useWallet', () => ({
+  useWallet: () => ({ address: null, connect: jest.fn(), disconnect: jest.fn() }),
+}));
+jest.mock('@/hooks/useAtRiskLoans', () => ({
+  useAtRiskLoans: () => ({ atRiskCount: 0 }),
+}));
+jest.mock('@/hooks/useNotifications', () => ({
+  useNotifications: () => ({
+    notifications: [],
+    unreadCount: 0,
+    markRead: jest.fn(),
+    markAllRead: jest.fn(),
+    dismiss: jest.fn(),
+    dismissAll: jest.fn(),
+  }),
 }));
 
 // Mock next/link
@@ -38,11 +56,41 @@ describe('Navbar', () => {
     expect(screen.getAllByRole('link', { name: /settings/i }).length).toBeGreaterThan(0);
   });
 
+  // #781: aria-current="page" is set on the active link
   it('marks the active page with aria-current=page', () => {
     render(<Navbar />);
     const activeLinks = screen.getAllByRole('link', { name: /dashboard/i });
     const desktopActive = activeLinks.find((l) => l.getAttribute('aria-current') === 'page');
     expect(desktopActive).toBeTruthy();
+  });
+
+  // #781: inactive links do NOT have aria-current
+  it('inactive links do not have aria-current', () => {
+    render(<Navbar />);
+    const loansLinks = screen.getAllByRole('link', { name: /loans/i });
+    const hasAriaCurrent = loansLinks.some((l) => l.getAttribute('aria-current') === 'page');
+    expect(hasAriaCurrent).toBe(false);
+  });
+
+  // #781: active link uses design token colour (inline style with CSS var)
+  it('active link uses a design token colour via inline style', () => {
+    render(<Navbar />);
+    const activeLinks = screen.getAllByRole('link', { name: /dashboard/i });
+    const activeLink = activeLinks.find((l) => l.getAttribute('aria-current') === 'page');
+    expect(activeLink).toBeTruthy();
+    // The style should reference CSS custom properties (design tokens)
+    const style = activeLink!.getAttribute('style') || '';
+    expect(style).toMatch(/var\(--token-primary\)/);
+  });
+
+  // #781: active indicator — bottom border is set as a CSS rule
+  it('active link has border-bottom styling as active indicator', () => {
+    render(<Navbar />);
+    const activeLinks = screen.getAllByRole('link', { name: /dashboard/i });
+    const activeLink = activeLinks.find((l) => l.getAttribute('aria-current') === 'page');
+    expect(activeLink).toBeTruthy();
+    const classes = activeLink!.className;
+    expect(classes).toMatch(/border-b/);
   });
 
   // Task scenario 1: user wants to view their loans from any page
@@ -66,26 +114,63 @@ describe('Navbar', () => {
     expect(settingsLink).toHaveAttribute('href', '/settings');
   });
 
-  it('mobile menu opens and closes on hamburger click', async () => {
-    render(<Navbar />);
-    // mobile menu is closed initially
-    expect(document.getElementById('mobile-menu')).toBeNull();
+  describe('mobile hamburger menu (#1498)', () => {
+    it('renders a collapsed toggle wired to the drawer panel', () => {
+      render(<Navbar />);
+      const toggle = screen.getByRole('button', { name: 'Open navigation menu' });
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      expect(toggle).toHaveAttribute('aria-controls', 'mobile-nav-drawer');
+    });
 
-    await userEvent.click(screen.getByRole('button', { name: /open menu/i }));
-    expect(screen.getByRole('button', { name: /close menu/i })).toBeTruthy();
-    expect(document.getElementById('mobile-menu')).toBeTruthy();
-  });
+    it('opens the drawer, moves focus into it, and lists every section', () => {
+      render(<Navbar />);
+      fireEvent.click(screen.getByRole('button', { name: 'Open navigation menu' }));
 
-  it('mobile menu closes when a link is clicked', async () => {
-    render(<Navbar />);
-    await userEvent.click(screen.getByRole('button', { name: /open menu/i }));
-    const mobileMenu = document.getElementById('mobile-menu');
-    expect(mobileMenu).toBeTruthy();
+      const toggle = screen.getByRole('button', { name: 'Close navigation menu', hidden: true });
+      expect(toggle).toHaveAttribute('aria-expanded', 'true');
+      const panel = document.getElementById('mobile-nav-drawer')!;
+      expect(panel).toBeTruthy();
+      expect(panel.contains(document.activeElement)).toBe(true);
 
-    const loansLinks = screen.getAllByRole('link', { name: /loans/i });
-    // click the one inside the mobile menu
-    await userEvent.click(loansLinks[loansLinks.length - 1]);
-    expect(document.getElementById('mobile-menu')).toBeNull();
+      for (const label of [
+        'Dashboard',
+        'Loans',
+        'Collateral',
+        'Transactions',
+        'Settings',
+        'Profile',
+        'Help & FAQ',
+      ]) {
+        expect(panel.querySelector(`a[href]`)).toBeTruthy();
+        expect(
+          Array.from(panel.querySelectorAll('a')).some((a) => a.textContent?.includes(label))
+        ).toBe(true);
+      }
+    });
+
+    it('closes on Escape and returns focus to the toggle', () => {
+      render(<Navbar />);
+      fireEvent.click(screen.getByRole('button', { name: 'Open navigation menu' }));
+      fireEvent.keyDown(document, { key: 'Escape' });
+
+      const toggle = screen.getByRole('button', { name: 'Open navigation menu' });
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      expect(document.activeElement).toBe(toggle);
+    });
+
+    it('closes when a drawer link is chosen', () => {
+      render(<Navbar />);
+      fireEvent.click(screen.getByRole('button', { name: 'Open navigation menu' }));
+      const panel = document.getElementById('mobile-nav-drawer')!;
+      const loans = Array.from(panel.querySelectorAll('a')).find((a) =>
+        a.textContent?.includes('Loans')
+      )!;
+      fireEvent.click(loans);
+      expect(screen.getByRole('button', { name: 'Open navigation menu' })).toHaveAttribute(
+        'aria-expanded',
+        'false'
+      );
+    });
   });
 
   it('has no axe accessibility violations', async () => {

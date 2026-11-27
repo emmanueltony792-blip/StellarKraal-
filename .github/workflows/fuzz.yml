@@ -1,10 +1,22 @@
 name: Contract Fuzzing
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - "contracts/**"
   pull_request:
     paths:
       - "contracts/**"
 
+# Concurrency (issue #1502): group runs by branch/ref so a new push
+# cancels stale, in-progress runs on the same branch (PRs and feature
+# branches). Runs on the default branch (main) are never cancelled so
+# release CI always completes instead of being interrupted.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   fuzz:
     name: cargo-fuzz (60s per target)
@@ -40,6 +52,10 @@ jobs:
       - name: Fuzz interest_rate (60s)
         working-directory: contracts/stellarkraal
         run: cargo +nightly fuzz run interest_rate -- -max_total_time=60
+
+      - name: Fuzz liquidation (60s)
+        working-directory: contracts/stellarkraal
+        run: cargo +nightly fuzz run liquidation -- -max_total_time=60
 
       - name: Upload crash artifacts
         if: failure()

@@ -18,20 +18,26 @@ import {
   listDeletedCollateral,
   isCollateralPledged,
   getLoanSummaryForBorrower,
-  getAppraisalHistory,
+  getAppraisalHistoryCursor,
+  decodeAppraisalCursor,
   addAppraisal,
   insertLoan,
   getLoan,
   listLoans,
+  listActiveLoans,
   updateLoan,
   softDeleteLoan,
   restoreLoan,
   listDeletedLoans,
+  insertTransaction,
   listTransactions,
   getTransaction,
-  updateCollateral,
   insertAuditEntry,
   listAuditEntries,
+  getOriginationFeeBps,
+  setOriginationFeeBps,
+  getProfile,
+  updateProfile,
   type TransactionType,
   type CollateralStatus,
   type TransactionStatus,
@@ -39,6 +45,7 @@ import {
 import { corsMiddleware } from './middleware/cors';
 import { helmetMiddleware } from './middleware/helmet';
 import { correlationMiddleware } from './middleware/correlation';
+import { requestIdMiddleware } from './middleware/requestId';
 import { loggingMiddleware } from './middleware/logging';
 import { getIdempotencyEntry, setIdempotencyEntry } from './middleware/idempotency';
 import {
@@ -54,6 +61,9 @@ import {
 import logger, { createRequestLogger } from './utils/logger';
 import { pool, PoolExhaustedError } from './utils/connectionPool';
 import { auditMiddleware, redact, auditLogger } from './middleware/audit';
+import { registerSignalHandlers } from './utils/gracefulShutdown';
+import { requestDrainingMiddleware } from './middleware/requestDraining';
+import { shutdownGuardMiddleware } from './middleware/shutdownGuard';
 import { authRouter, jwtMiddleware } from './middleware/auth';
 import { timeoutMiddleware } from './middleware/timeout';
 import {
@@ -67,34 +77,44 @@ import {
   invalidateCache,
   createResponseCacheMiddleware,
 } from './utils/responseCache';
-import { randomUUID } from 'crypto';
 import path from 'path';
-import { mkdirSync } from 'fs';
+import { mkdirSync, unlinkSync } from 'fs';
 import multer from 'multer';
 import { z } from 'zod';
-import { globalLimiter, authLimiter, readLimiter, writeLimiter } from './middleware/rateLimit';
+import { globalLimiter, authLimiter, readLimiter, writeLimiter, walletLimiter } from './middleware/rateLimit';
 import { asyncHandler } from './utils/asyncHandler';
 import { validate } from './middleware/validate';
 import { stellarPublicKeySchema } from './validators/stellar';
 import {
   createCollateralSchema,
+  multipartCollateralSchema,
+  toValidationMessagesByField,
   updateCollateralSchema,
-  type CreateCollateralInput,
   type UpdateCollateralInput,
 } from './validators/collateral';
 import rpcClient from './utils/rpcClient';
 import { mapSorobanError } from './utils/sorobanErrors';
 import { registerWebhook, getWebhooks, getDeliveryLogs, fireWebhooks } from './webhooks';
-import { scheduleHealthFactorJob, runHealthFactorJob } from './jobs/healthFactorJob';
+import { etagMiddleware } from './utils/etag';
+import {
+  scheduleHealthFactorJob,
+  runHealthFactorJob,
+  evaluateHealthFactors,
+} from './jobs/healthFactorJob';
 import { scheduleRepaymentReminderJob } from './jobs/repaymentReminderJob';
 import { compressionMiddleware } from './middleware/compression';
+import { sanitizeInput } from './middleware/sanitize';
 import { apiKeyRouter } from './middleware/apiKey';
 import { deduplicationMiddleware } from './middleware/deduplication';
 import { v2Router } from './routes/v2';
-import { httpActiveConnections, httpRequestDurationSeconds, httpRequestsTotal } from './metrics';
+import { createGraphQLMiddleware } from './graphql/server';
+import { registry, httpActiveConnections, httpRequestDurationSeconds, httpRequestsTotal, updateActiveLoansGauge, updateStellarkraalActiveLoansGauge } from './metrics';
 import { fireAlert } from './utils/alerting';
 import { rules } from './utils/alertRules';
 import { healthRouter } from './routes/health';
+import { loanRepaymentRouter } from './routes/loanRepayment';
+import { metricsAuthMiddleware } from './middleware/metricsAuth';
+import { bodySizeLimit, MAX_BODY_SIZE_BYTES } from './middleware/bodySizeLimit';
 
 // ── 5xx spike tracking (rolling 60s window) ───────────────────────────────────
 const fivexxTimestamps: number[] = [];
@@ -126,11 +146,30 @@ const app = express();
 
 // Startup warning for CORS misconfiguration
 app.use(helmetMiddleware);
+app.use(requestIdMiddleware);
 app.use(corsMiddleware);
-app.use(express.json());
+app.use(bodySizeLimit);
+app.use(express.json({ limit: `${MAX_BODY_SIZE_BYTES}b` }));
+app.use(express.urlencoded({ extended: true, limit: `${MAX_BODY_SIZE_BYTES}b` }));
+app.use(sanitizeInput);
 app.use(compressionMiddleware);
 
-// ── Health check — excluded from rate limiting and JWT ────────────────────────
+// Request draining middleware - track in-flight requests for graceful shutdown
+app.use(requestDrainingMiddleware);
+
+// Shutdown guard middleware - reject new requests during graceful shutdown
+app.use(shutdownGuardMiddleware);
+
+// GET /health
+app.get('/health', async (_req: Request, res: Response) => {
+  const dbHealthy = await checkDbHealth().catch(() => false);
+  res.status(dbHealthy ? 200 : 503).json({
+    status: dbHealthy ? 'ok' : 'degraded',
+    db: dbHealthy ? 'ok' : 'error',
+    uptime: Math.floor((Date.now() - startTime) / 1000),
+  });
+});
+
 // GET /api/health
 app.get('/api/health', async (_req: Request, res: Response) => {
   const uptime = Math.floor((Date.now() - startTime) / 1000);
@@ -162,6 +201,32 @@ app.get('/api/health', async (_req: Request, res: Response) => {
  */
 app.use('/api/v1/health', healthRouter);
 
+// ── Prometheus metrics endpoint ───────────────────────────────────────────────
+/**
+ * GET /metrics
+ *
+ * Exposes Prometheus-format metrics for scraping.
+ * Includes default Node.js metrics (memory, CPU, event loop lag) plus
+ * application-specific counters and histograms (HTTP requests, duration,
+ * DB pool acquired/available/wait) and business metrics (loan lifecycle
+ * counters, active_loans_total, contract_rpc_duration_seconds).
+ *
+ * When METRICS_TOKEN is configured, requires Authorization: Bearer <token>.
+ * Otherwise, metrics are accessible without authentication (intended for
+ * local/dev only).
+ */
+app.get('/metrics', metricsAuthMiddleware, async (_req: Request, res: Response) => {
+  try {
+    const activeLoans = listActiveLoans();
+    updateActiveLoansGauge(activeLoans);
+    updateStellarkraalActiveLoansGauge(activeLoans);
+    res.set('Content-Type', registry.contentType);
+    res.end(await registry.metrics());
+  } catch (err) {
+    res.status(500).end(String(err));
+  }
+});
+
 // Add API-Version: 1 header to all v1 responses
 app.use('/api/v1', (_req: Request, res: Response, next: NextFunction) => {
   res.setHeader('API-Version', '1');
@@ -169,11 +234,9 @@ app.use('/api/v1', (_req: Request, res: Response, next: NextFunction) => {
 });
 
 app.use(correlationMiddleware);
-// Request ID middleware
-app.use((req: Request, res: Response, next: NextFunction) => {
-  const requestId = (req.headers['x-request-id'] as string) || randomUUID();
-  (req as any).requestId = requestId;
-  res.setHeader('X-Request-ID', requestId);
+// Bind the request logger after the global ID middleware so every downstream
+// handler can emit structured entries with the same request identifier.
+app.use((req: Request, _res: Response, next: NextFunction) => {
   (req as any).logger = createRequestLogger(req.requestId!);
   next();
 });
@@ -181,19 +244,6 @@ app.use(globalLimiter);
 app.use(timeoutMiddleware(parseInt(config.TIMEOUT_GLOBAL_MS, 10)));
 app.use(loggingMiddleware);
 app.use('/uploads', express.static(path.join(__dirname, '..', 'uploads')));
-
-// Shutdown middleware - reject new requests during graceful shutdown
-let isShuttingDown = false;
-app.use((req: Request, res: Response, next: NextFunction) => {
-  if (isShuttingDown) {
-    res.setHeader('Connection', 'close');
-    return res.status(503).json({
-      error: 'Server is shutting down',
-      message: 'Please retry your request',
-    });
-  }
-  next();
-});
 
 // Request logging middleware
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -224,11 +274,49 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
 app.use('/api/auth', authLimiter, authRouter);
+app.use('/api/v1/auth', authLimiter, authRouter);
 app.use(jwtMiddleware);
 app.use(deduplicationMiddleware);
+app.use('/api/v1', loanRepaymentRouter);
 
 // ── API v2 stub ───────────────────────────────────────────────────────────────
 app.use('/api/v2', v2Router);
+
+// ── GraphQL endpoint (ADR-011, issue #1537) ───────────────────────────────────
+/**
+ * POST /api/v2/graphql
+ *
+ * Apollo Server v4 GraphQL endpoint exposing Query { loans, collateral, user }
+ * and Mutation { requestLoan, repayLoan } backed by the existing service layer.
+ *
+ * Also aliased at the legacy /graphql path for backwards compatibility.
+ *
+ * Apollo Sandbox (interactive explorer) is available in non-production.
+ *
+ * JWT auth middleware is applied so that the authenticated wallet address is
+ * forwarded to resolvers via GraphQLContext.userPublicKey.
+ * A per-request DataLoader (loansByBorrowerLoader) is added to context for
+ * N+1 prevention when resolving User.loans (#1537).
+ */
+let apolloServer: import('@apollo/server').ApolloServer | undefined;
+
+(async () => {
+  try {
+    const { middleware, server } = await createGraphQLMiddleware();
+    apolloServer = server;
+    // Apollo Server 4 / expressMiddleware requires JSON body parsing before the handler.
+    // jwtMiddleware guards POST requests (all GraphQL operations use POST).
+    // Cast to any to work around Express 5 generic overload resolution.
+    app.use('/api/v2/graphql', express.json(), jwtMiddleware, middleware as any);
+    // Keep the legacy /graphql alias to avoid breaking existing clients
+    app.use('/graphql', express.json(), jwtMiddleware, middleware as any);
+    logger.info('GraphQL endpoint mounted at /api/v2/graphql (alias: /graphql)');
+  } catch (err) {
+    logger.error('Failed to start Apollo Server', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+})();
 
 // ── API key routes ────────────────────────────────────────────────────────────
 app.use('/api/v1/admin/api-keys', apiKeyRouter);
@@ -385,7 +473,7 @@ async function buildContractTx(
     .build();
 
   try {
-    const prepared = await rpcClient.prepareTransaction(tx);
+    const prepared = await rpcClient.prepareTransaction(tx) as any;
     return prepared.toXDR();
   } catch (err) {
     throw mapSorobanError(err);
@@ -443,6 +531,7 @@ app.post(
 // POST /api/loan/request
 app.post(
   '/api/loan/request',
+  walletLimiter,
   timeoutMiddleware(CONTRACT_TIMEOUT_MS),
   asyncHandler(async (req: Request, res: Response) => {
     const validation = loanRequestSchema.safeParse(req.body);
@@ -676,6 +765,13 @@ app.post(
       const maxLoanAmount = Math.floor(collateral.appraised_value * 0.8);
       const loanAmount = Math.min(requestedAmount, maxLoanAmount);
 
+      // Read the origination fee at runtime from loan_config and snapshot it
+      // onto the loan record. The snapshot means a later fee change never
+      // alters an already-disbursed loan (#1533).
+      const feeBps = getOriginationFeeBps();
+      const originationFee = Math.floor((loanAmount * feeBps) / 10_000);
+      const feePercentage = feeBps / 100;
+
       const xdrTx = await buildContractTx(borrowerAddress, 'request_loan', [
         new Address(borrowerAddress).toScVal(),
         nativeToScVal(collateralId, { type: 'string' }),
@@ -687,9 +783,14 @@ app.post(
         borrower: borrowerAddress,
         collateral_id: collateralId,
         amount: loanAmount,
+        origination_fee: originationFee,
+        fee_percentage_bps: feeBps,
       });
+      invalidateCache('/api/loans');
 
-      return res.status(201).json({ loan, xdr: xdrTx });
+      // Expose the fee explicitly so the borrower can review it before
+      // signing the returned XDR (#1533).
+      return res.status(201).json({ loan, xdr: xdrTx, originationFee, feePercentage });
     } finally {
       pendingPledges.delete(collateralId);
     }
@@ -789,7 +890,7 @@ app.get(
       return res.status(404).json({ error: `Loan ${req.params.id} not found` });
     }
 
-    const collateral = getCollateral(loan.collateral_id);
+    const collateral = getCollateralIncludingDeleted(loan.collateral_id);
 
     // Fetch on-chain status from Soroban contract
     let onChainStatus: unknown = null;
@@ -840,7 +941,7 @@ app.get('/api/loan/:id', readLimiter, async (req: Request, res: Response, next: 
 });
 
 // GET /api/health/:loanId
-app.get('/api/health/:loanId', async (req: Request, res: Response, next: NextFunction) => {
+app.get('/api/health/:loanId', readLimiter, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const contract = new Contract(CONTRACT_ID);
     const account = await rpcClient.getAccount(
@@ -979,12 +1080,12 @@ app.post(
 );
 
 // GET /api/admin/webhooks — list registered webhooks
-app.get('/api/admin/webhooks', (req: Request, res: Response) => {
+app.get('/api/admin/webhooks', readLimiter, (req: Request, res: Response) => {
   res.json(getWebhooks());
 });
 
 // GET /api/admin/webhooks/logs — delivery logs
-app.get('/api/admin/webhooks/logs', (req: Request, res: Response) => {
+app.get('/api/admin/webhooks/logs', readLimiter, (req: Request, res: Response) => {
   res.json(getDeliveryLogs());
 });
 
@@ -1056,6 +1157,63 @@ app.get(
   })
 );
 
+/**
+ * GET /api/v1/admin/stats — platform-wide statistics.
+ *
+ * Returns aggregated platform metrics: total users, loans, collateral, TVL, and active loan count.
+ * Admin-only endpoint with 60-second response cache to avoid expensive aggregations.
+ *
+ * Response: { totalUsers, totalLoans, totalCollateral, totalValueLocked, activeLoansCount }
+ */
+app.get(
+  '/api/v1/admin/stats',
+  createResponseCacheMiddleware(60 * 1000), // 60s cache
+  asyncHandler(async (req: Request, res: Response) => {
+    // Admin-only: require role === "admin" in JWT payload
+    const user = (req as any).user as { publicKey?: string; role?: string } | undefined;
+    if (!user || user.role !== 'admin') {
+      return res.status(403).json({ error: 'Forbidden: admin role required' });
+    }
+
+    // Get all collaterals (non-deleted)
+    const collateralsResult = listCollateral();
+    const collaterals = collateralsResult.data;
+
+    // Get all loans (non-deleted)
+    const loansResult = listLoans();
+    const loans = loansResult.data;
+
+    // Get active loans
+    const activeLoans = listActiveLoans();
+
+    // Aggregate stats
+    const totalCollateral = collateralsResult.total;
+    const totalLoans = loansResult.total;
+    const activeLoansCount = activeLoans.length;
+
+    // Calculate total value locked (sum of collateral appraised values in XLM)
+    const totalValueLockedStroops = collaterals.reduce(
+      (sum, c) => sum + (c.appraised_value || 0),
+      0
+    );
+    const totalValueLocked = parseFloat((totalValueLockedStroops / 1e7).toFixed(2));
+
+    // Count unique users (owners of collaterals or borrowers of loans)
+    const uniqueUsers = new Set<string>();
+    collaterals.forEach((c) => uniqueUsers.add(c.owner));
+    loans.forEach((l) => uniqueUsers.add(l.borrower));
+    const totalUsers = uniqueUsers.size;
+
+    res.json({
+      totalUsers,
+      totalLoans,
+      totalCollateral,
+      totalValueLocked,
+      activeLoansCount,
+    });
+  })
+);
+
 // POST /api/v1/admin/liquidation-check — manually trigger health factor job (#615)
 app.post(
   '/api/v1/admin/liquidation-check',
@@ -1066,6 +1224,40 @@ app.post(
     }
     const updated = await runHealthFactorJob();
     res.json({ updated, triggeredAt: new Date().toISOString() });
+  })
+);
+
+// POST /api/v1/admin/liquidation/check — evaluate liquidation candidates
+app.post(
+  '/api/v1/admin/liquidation/check',
+  asyncHandler(async (req: Request, res: Response) => {
+    const user = (req as any).user as { publicKey?: string; role?: string } | undefined;
+    if (!user || user.role !== 'admin') {
+      return res.status(403).json({ error: 'Forbidden: admin role required' });
+    }
+
+    const dryRun = req.query.dryRun === 'true';
+    insertAuditEntry({
+      userId: user.publicKey ?? 'unknown',
+      action: 'liquidation.check',
+      resource: 'liquidation',
+      resourceId: 'bulk',
+      requestBody: redact({ dryRun }),
+      ip: req.ip,
+    });
+    auditLogger.info('liquidation.check', {
+      requestId: (req as any).requestId,
+      userId: user.publicKey,
+      dryRun,
+    });
+
+    const evaluation = await evaluateHealthFactors({ applyUpdates: !dryRun });
+    res.json({
+      loans: evaluation.candidates,
+      dryRun,
+      updated: evaluation.updated,
+      triggeredAt: new Date().toISOString(),
+    });
   })
 );
 
@@ -1080,6 +1272,7 @@ app.get('/api/admin/deleted/collateral', (req: Request, res: Response) => {
 app.post('/api/admin/restore/collateral/:id', (req: Request, res: Response) => {
   const ok = restoreCollateral(req.params.id as string);
   if (!ok) return res.status(404).json({ error: 'Record not found or not deleted' });
+  invalidateCache('/api/collateral');
   res.json({ restored: true, id: req.params.id });
 });
 
@@ -1120,6 +1313,7 @@ const handleDeleteCollateral = (req: Request, res: Response) => {
 
   const ok = softDeleteCollateral(id);
   if (!ok) return res.status(404).json({ error: 'Record not found' });
+  invalidateCache('/api/collateral');
   res.json({ deleted: true, id });
 };
 
@@ -1134,7 +1328,7 @@ const upload = multer({
     destination: (_req, _file, cb) => cb(null, uploadsDir),
     filename: (_req, file, cb) => cb(null, `${randomUUID()}${path.extname(file.originalname)}`),
   }),
-  limits: { fileSize: 10 * 1024 * 1024 }, // 10 MB
+  limits: { fileSize: MAX_BODY_SIZE_BYTES },
   fileFilter: (_req, file, cb) => {
     if (file.mimetype.startsWith('image/')) cb(null, true);
     else cb(new Error('Only image files are allowed'));
@@ -1189,11 +1383,10 @@ app.post(
       animal_type: species.trim(),
       count: 1,
       appraised_value,
-      species: species.trim(),
       breed: breed.trim(),
-      age: ageNum,
-      weight: weightNum,
-      image_url: imageUrl,
+      age_years: ageNum,
+      weight_kg: weightNum,
+      photo_url: imageUrl,
     });
 
     invalidateCache('/api/collateral');
@@ -1203,18 +1396,167 @@ app.post(
 
 // ── v1 collateral CRUD ────────────────────────────────────────────────────────
 
-// POST /api/v1/collateral — register collateral (DB record)
+const COLLATERAL_IMAGE_EXTENSIONS: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+};
+
+class CollateralImageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CollateralImageError';
+  }
+}
+
+function isMultipartRequest(req: Request): boolean {
+  const contentType = req.headers['content-type'];
+  const value = Array.isArray(contentType) ? contentType[0] : contentType;
+  return typeof value === 'string' && value.toLowerCase().startsWith('multipart/form-data');
+}
+
+function removeUploadedFile(file?: Express.Multer.File): void {
+  if (!file?.path) return;
+  try {
+    unlinkSync(file.path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+function normalizeCollateralBody(body: unknown): unknown {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return body;
+  const copy = { ...(body as Record<string, unknown>) };
+  delete copy.owner;
+  if (copy.animal_type === undefined && copy.animalType !== undefined) {
+    copy.animal_type = copy.animalType;
+  }
+  delete copy.animalType;
+  if (copy.age === undefined && copy.age_years !== undefined) copy.age = copy.age_years;
+  if (copy.weight === undefined && copy.weight_kg !== undefined) copy.weight = copy.weight_kg;
+  delete copy.age_years;
+  delete copy.weight_kg;
+  return copy;
+}
+
+function sendCollateralValidationError(res: Response, details: Record<string, string[]>): Response {
+  return res.status(422).json({
+    error: 'Validation failed',
+    code: 'VALIDATION_ERROR',
+    details,
+  });
+}
+
+const v1CollateralImageUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, uploadsDir),
+    filename: (_req, file, cb) => {
+      const extension = COLLATERAL_IMAGE_EXTENSIONS[file.mimetype.toLowerCase()] ?? '.bin';
+      cb(null, `${randomUUID()}${extension}`);
+    },
+  }),
+  limits: { fileSize: MAX_BODY_SIZE_BYTES },
+  fileFilter: (_req, file, cb) => {
+    const mimetype = file.mimetype.toLowerCase();
+    if (!COLLATERAL_IMAGE_EXTENSIONS[mimetype]) {
+      cb(new CollateralImageError('image must be a JPEG or PNG file'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+const parseV1CollateralImage = (req: Request, res: Response, next: NextFunction): void => {
+  if (!isMultipartRequest(req)) {
+    next();
+    return;
+  }
+  v1CollateralImageUpload.single('image')(req, res, next);
+};
+
+const handleV1CollateralImageError = (
+  err: Error,
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void => {
+  const isMulterError =
+    typeof multer.MulterError === 'function' && err instanceof multer.MulterError;
+  const isUploadError = isMulterError || err instanceof CollateralImageError;
+  if (!isUploadError) {
+    next(err);
+    return;
+  }
+
+  removeUploadedFile(req.file);
+  if (isMulterError && (err as { code?: string }).code === 'LIMIT_FILE_SIZE') {
+    res.status(413).json({ error: 'Payload Too Large' });
+    return;
+  }
+  const message = err.message || 'image upload is invalid';
+  res.status(422).json({
+    error: 'Validation failed',
+    code: 'VALIDATION_ERROR',
+    details: { image: [message] },
+  });
+};
+
 app.post(
   '/api/v1/collateral',
   timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
-  validate(createCollateralSchema, { statusCode: 422, errorShape: 'dictionary' }),
+  writeLimiter,
+  parseV1CollateralImage,
   asyncHandler(async (req: Request, res: Response) => {
     const owner = (req as Request & { user?: { publicKey?: string } }).user?.publicKey;
-    if (!owner) {
+    if (typeof owner !== 'string' || owner.length === 0) {
+      removeUploadedFile(req.file);
       return res.status(401).json({ error: 'Authenticated wallet address required' });
     }
 
-    const { animal_type, count, appraised_value } = req.body as CreateCollateralInput;
+    if (isMultipartRequest(req)) {
+      const validation = multipartCollateralSchema.safeParse(
+        normalizeCollateralBody(req.body)
+      );
+      const details: Record<string, string[]> = validation.success
+        ? {}
+        : toValidationMessagesByField(validation.error.issues);
+      if (!req.file) {
+        details.image = ['image is required'];
+      }
+      if (!validation.success || !req.file) {
+        removeUploadedFile(req.file);
+        return sendCollateralValidationError(res, details);
+      }
+
+      const { animal_type, breed, age, weight } = validation.data;
+      try {
+        const record = insertCollateral({
+          id: randomUUID(),
+          owner,
+          animal_type,
+          count: 1,
+          appraised_value: Math.round(weight * 100),
+          breed,
+          age_years: age,
+          weight_kg: weight,
+          photo_url: `/uploads/${req.file.filename}`,
+        });
+        invalidateCache('/api/collateral');
+        return res.status(201).json(record);
+      } catch (error) {
+        removeUploadedFile(req.file);
+        throw error;
+      }
+    }
+
+    const validation = createCollateralSchema.safeParse(normalizeCollateralBody(req.body));
+    if (!validation.success) {
+      return sendCollateralValidationError(
+        res,
+        toValidationMessagesByField(validation.error.issues)
+      );
+    }
+
+    const { animal_type, count, appraised_value } = validation.data;
     const record = insertCollateral({
       id: randomUUID(),
       owner,
@@ -1223,8 +1565,9 @@ app.post(
       appraised_value,
     });
     invalidateCache('/api/collateral');
-    res.status(201).json(record);
-  })
+    return res.status(201).json(record);
+  }),
+  handleV1CollateralImageError
 );
 
 // PATCH /api/v1/collateral/:id — partially update collateral fields
@@ -1253,6 +1596,7 @@ app.patch(
 // GET /api/v1/collateral — list collateral with optional filters and pagination
 app.get(
   '/api/v1/collateral',
+  etagMiddleware,
   asyncHandler(async (req: Request, res: Response) => {
     const page = req.query.page !== undefined ? Number(req.query.page) : 1;
     const pageSize = req.query.pageSize !== undefined ? Number(req.query.pageSize) : 20;
@@ -1273,12 +1617,23 @@ app.get(
   })
 );
 
+// GET /api/v1/collateral/:id — fetch one collateral record
+app.get(
+  '/api/v1/collateral/:id',
+  readLimiter,
+  asyncHandler(async (req: Request, res: Response) => {
+    const record = getCollateral(req.params.id as string);
+    if (!record) return res.status(404).json({ error: 'Collateral not found' });
+    res.json(record);
+  })
+);
+
 // PUT /api/v1/collateral/:id/appraise — update appraised_value
 app.put(
   '/api/v1/collateral/:id/appraise',
   timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
   asyncHandler(async (req: Request, res: Response) => {
-    const { appraised_value } = req.body;
+    const { appraised_value, appraiserNote } = req.body;
     if (
       typeof appraised_value !== 'number' ||
       !Number.isInteger(appraised_value) ||
@@ -1286,42 +1641,125 @@ app.put(
     ) {
       return res.status(400).json({ error: 'appraised_value must be a positive integer' });
     }
+    if (appraiserNote !== undefined && typeof appraiserNote !== 'string') {
+      return res.status(400).json({ error: 'appraiserNote must be a string' });
+    }
     const record = getCollateral(req.params.id as string);
     if (!record) return res.status(404).json({ error: 'Record not found' });
     record.appraised_value = appraised_value;
     const appraiser = (req as Request & { user?: { publicKey?: string } }).user?.publicKey;
     setAppraisal(req.params.id as string, appraised_value);
-    addAppraisal(req.params.id as string, appraised_value, appraiser);
+    addAppraisal(req.params.id as string, appraised_value, appraiser, appraiserNote);
     invalidateCache(`/api/v1/collateral/${req.params.id}/appraisals`);
     res.json(record);
   })
 );
 
-// GET /api/v1/collateral/:id/appraisals — paginated appraisal history
+/**
+ * @openapi
+ * /collateral/{id}/appraisals:
+ *   get:
+ *     tags:
+ *       - collateral
+ *     summary: Get appraisal history
+ *     description: Returns appraisal history ordered by appraisedAt descending. Only the collateral owner or an authenticated admin may access it. Timestamp ties use append order for stable cursor traversal.
+ *     operationId: getCollateralAppraisals
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         description: Collateral record ID
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: cursor
+ *         description: Opaque nextCursor from a previous response; omit for the first page
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: limit
+ *         description: Maximum appraisals per page
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           maximum: 50
+ *           default: 20
+ *     responses:
+ *       '200':
+ *         description: Appraisal history page
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               required: [data, nextCursor, hasMore]
+ *               properties:
+ *                 data:
+ *                   type: array
+ *                   items:
+ *                     type: object
+ *                     required: [appraisedAt, valueUSD, appraiserNote]
+ *                     properties:
+ *                       appraisedAt:
+ *                         type: string
+ *                         format: date-time
+ *                         description: Time the appraisal was recorded
+ *                       valueUSD:
+ *                         type: number
+ *                         description: Recorded appraisal value
+ *                       appraiserNote:
+ *                         type: string
+ *                         nullable: true
+ *                         description: Appraiser note, or null if none was recorded
+ *                 nextCursor:
+ *                   type: string
+ *                   nullable: true
+ *                   description: Next page cursor, or null on the final page
+ *                 hasMore:
+ *                   type: boolean
+ *                   description: Whether further appraisals exist
+ *       '400':
+ *         $ref: '#/components/responses/ValidationError'
+ *       '401':
+ *         $ref: '#/components/responses/Unauthorized'
+ *       '404':
+ *         description: Collateral not found, deleted, or not owned by the caller
+ */
 app.get(
   '/api/v1/collateral/:id/appraisals',
-  createResponseCacheMiddleware(5 * 60 * 1000),
+  readLimiter,
   asyncHandler(async (req: Request, res: Response) => {
+    // Authorize every request; private history must not be served from a shared cache.
+    const user = (req as Request & { user?: { publicKey?: string; role?: string } }).user;
+    if (!user?.publicKey) return res.status(401).json({ error: 'Authentication required' });
     const id = req.params.id as string;
     const record = getCollateral(id);
     if (!record) return res.status(404).json({ error: 'Collateral not found' });
 
-    const user = (req as Request & { user?: { publicKey?: string; role?: string } }).user;
-    if (!user || (user.role !== 'admin' && user.publicKey !== record.owner)) {
+    if (user.role !== 'admin' && user.publicKey !== record.owner) {
       return res.status(404).json({ error: 'Collateral not found' });
     }
 
-    const pageRaw = req.query.page !== undefined ? Number(req.query.page) : 1;
     const limitRaw = req.query.limit !== undefined ? Number(req.query.limit) : 20;
-    if (!Number.isInteger(pageRaw) || pageRaw < 1) {
-      return res.status(400).json({ error: 'page must be a positive integer' });
+    if (req.query.limit !== undefined && typeof req.query.limit !== 'string') {
+      return res.status(400).json({ error: 'limit must be between 1 and 50' });
     }
-    if (!Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > 100) {
-      return res.status(400).json({ error: 'limit must be between 1 and 100' });
+    if (!Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > 50) {
+      return res.status(400).json({ error: 'limit must be between 1 and 50' });
+    }
+    if (req.query.cursor !== undefined && typeof req.query.cursor !== 'string') {
+      return res.status(400).json({ error: 'Invalid cursor' });
+    }
+    const cursor = req.query.cursor as string | undefined;
+    if (cursor) {
+      const position = decodeAppraisalCursor(cursor);
+      if (!position || position.collateralId !== id) {
+        return res.status(400).json({ error: 'Invalid cursor' });
+      }
     }
 
-    const result = getAppraisalHistory(id, pageRaw, limitRaw)!;
-    res.json(result);
+    res.json(getAppraisalHistoryCursor(id, cursor, limitRaw));
   })
 );
 
@@ -1351,25 +1789,27 @@ app.patch(
 
     const updates = validation.data;
 
+    const id = req.params.id as string;
+
     if (updates.appraised_value !== undefined && updates.appraised_value <= 0) {
       return res.status(400).json({ error: 'appraised_value must be positive' });
     }
 
-    const record = getCollateral(req.params.id);
+    const record = getCollateral(id);
     if (!record) return res.status(404).json({ error: 'Record not found' });
 
     // 409: pledged to active loan and appraised_value is being reduced
     if (
       updates.appraised_value !== undefined &&
       updates.appraised_value < record.appraised_value &&
-      isCollateralPledged(req.params.id)
+      isCollateralPledged(id)
     ) {
       return res.status(409).json({
         error: 'Cannot reduce appraised_value: collateral is pledged to an active loan',
       });
     }
 
-    const updated = updateCollateral(req.params.id, updates);
+    const updated = updateCollateral(id, updates);
     if (!updated) return res.status(404).json({ error: 'Record not found' });
 
     // Audit log entry
@@ -1378,7 +1818,7 @@ app.patch(
       userId: user?.publicKey ?? 'anonymous',
       action: 'collateral.patch',
       resource: 'collateral',
-      resourceId: req.params.id,
+      resourceId: id,
       requestBody: redact(updates),
       ip: req.ip,
     });
@@ -1388,7 +1828,7 @@ app.patch(
       userId: user?.publicKey,
       updates: redact(updates),
     });
-
+    invalidateCache('/api/collateral');
     res.json(updated);
   })
 );
@@ -1462,12 +1902,42 @@ app.post(
       });
     }
 
-    const origFeeBps = parseInt(config.ORIG_FEE_BPS, 10);
+    // Read the origination fee at runtime from the loan_config table so an
+    // admin update takes effect without a redeploy (#1533).
+    const origFeeBps = getOriginationFeeBps();
     const originationFee = Math.floor((principal * origFeeBps) / 10_000);
     const totalAmount = principal + originationFee;
     const interestRate = origFeeBps / 100;
+    // Percentage representation of the BPS value (e.g. 50 bps -> 0.5).
+    const feePercentage = origFeeBps / 100;
 
-    return res.json({ principal, originationFee, totalAmount, interestRate });
+    return res.json({ principal, originationFee, totalAmount, interestRate, feePercentage });
+  })
+);
+
+// GET /api/v1/loans — paginated loan listing with ETag support
+app.get(
+  '/api/v1/loans',
+  etagMiddleware,
+  readLimiter,
+  asyncHandler(async (req: Request, res: Response) => {
+    const page = req.query.page !== undefined ? Number(req.query.page) : 1;
+    const pageSize = req.query.pageSize !== undefined ? Number(req.query.pageSize) : 20;
+    if (!Number.isInteger(page) || page < 1) {
+      return res.status(400).json({ error: 'page must be a positive integer' });
+    }
+    if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) {
+      return res.status(400).json({ error: 'pageSize must be between 1 and 100' });
+    }
+    const borrowerAddress = typeof req.query.borrower === 'string' ? req.query.borrower : undefined;
+    const result = listLoans({ page, limit: pageSize, borrowerAddress });
+    res.json({
+      data: result.data,
+      total: result.total,
+      page: result.page,
+      limit: result.limit,
+      pageSize: result.limit,
+    });
   })
 );
 
@@ -1487,6 +1957,17 @@ app.get(
   })
 );
 
+// GET /api/v1/loans/:id — fetch one loan record
+app.get(
+  '/api/v1/loans/:id',
+  readLimiter,
+  asyncHandler(async (req: Request, res: Response) => {
+    const loan = getLoan(req.params.id as string);
+    if (!loan) return res.status(404).json({ error: 'Loan not found' });
+    res.json(loan);
+  })
+);
+
 // GET /api/admin/deleted/loans — list soft-deleted loan records
 app.get('/api/admin/deleted/loans', (req: Request, res: Response) => {
   res.json(listDeletedLoans());
@@ -1496,13 +1977,77 @@ app.get('/api/admin/deleted/loans', (req: Request, res: Response) => {
 app.post('/api/admin/restore/loans/:id', (req: Request, res: Response) => {
   const ok = restoreLoan(req.params.id as string);
   if (!ok) return res.status(404).json({ error: 'Record not found or not deleted' });
+  invalidateCache('/api/loans');
   res.json({ restored: true, id: req.params.id });
 });
+
+// ── Loan configuration ──────────────────────────────────────────────────────────
+
+// Admin authorisation: an authenticated admin role, a matching ADMIN_API_KEY
+// bearer, or the x-admin-key / admin-api-key header. Mirrors the check used by
+// the collateral/loan admin routes.
+function isAdminRequest(req: Request): boolean {
+  const user = (req as Request & { user?: { publicKey?: string; role?: string } }).user;
+  const key = config.ADMIN_API_KEY;
+  return Boolean(
+    (user && user.role === 'admin') ||
+      (key && user && user.publicKey === key) ||
+      (key &&
+        ((req.headers['x-admin-key'] as string) === key ||
+          (req.headers['admin-api-key'] as string) === key))
+  );
+}
+
+const updateOriginationFeeSchema = z.object({
+  originationFeeBps: z.number().int().min(0).max(10_000),
+});
+
+// GET /api/admin/loan-config/origination-fee — current runtime origination fee
+app.get('/api/admin/loan-config/origination-fee', (req: Request, res: Response) => {
+  if (!isAdminRequest(req)) {
+    return res.status(403).json({ error: 'Forbidden: admin only' });
+  }
+  res.json({ originationFeeBps: getOriginationFeeBps() });
+});
+
+// PATCH /api/admin/loan-config/origination-fee — update the runtime origination
+// fee (basis points). The change is audit-logged and takes effect for new loan
+// requests immediately; existing loans keep their snapshot (#1533).
+app.patch(
+  '/api/admin/loan-config/origination-fee',
+  writeLimiter,
+  asyncHandler(async (req: Request, res: Response) => {
+    if (!isAdminRequest(req)) {
+      return res.status(403).json({ error: 'Forbidden: admin only' });
+    }
+
+    const validation = updateOriginationFeeSchema.safeParse(req.body);
+    if (!validation.success) {
+      return res.status(400).json({ error: 'Validation failed', details: validation.error.issues });
+    }
+
+    const user = (req as Request & { user?: { publicKey?: string } }).user;
+    const updatedBy = user?.publicKey ?? 'admin';
+    try {
+      const { feeBps, auditId } = setOriginationFeeBps(
+        validation.data.originationFeeBps,
+        updatedBy
+      );
+      return res.json({ originationFeeBps: feeBps, auditId });
+    } catch (err) {
+      return res.status(400).json({
+        error: 'Validation failed',
+        message: err instanceof Error ? err.message : 'Invalid origination fee',
+      });
+    }
+  })
+);
 
 // DELETE /api/loan/:id — soft delete a loan record
 app.delete('/api/loan/:id', (req: Request, res: Response) => {
   const ok = softDeleteLoan(req.params.id as string);
   if (!ok) return res.status(404).json({ error: 'Record not found' });
+  invalidateCache('/api/loans');
   res.json({ deleted: true, id: req.params.id });
 });
 
@@ -1513,6 +2058,9 @@ app.get(
     const borrower = req.query.borrower as string | undefined;
     const type = req.query.type as TransactionType | undefined;
     const status = req.query.status as TransactionStatus | undefined;
+    const loanId = typeof req.query.loanId === 'string' ? req.query.loanId : undefined;
+    const collateralId =
+      typeof req.query.collateralId === 'string' ? req.query.collateralId : undefined;
     const startDate = req.query.startDate as string | undefined;
     const endDate = req.query.endDate as string | undefined;
     const pageRaw = req.query.page !== undefined ? Number(req.query.page) : 1;
@@ -1537,6 +2085,8 @@ app.get(
       borrower,
       type,
       status,
+      loanId,
+      collateralId,
       startDate,
       endDate,
       page: pageRaw,
@@ -1643,25 +2193,297 @@ app.put(
   })
 );
 
+// ── Admin Loan Pause / Unpause ─────────────────────────────────────────────────
+
+const pauseLoanSchema = z.object({
+  reason: z.string().min(1, 'reason is required').max(500, 'reason must be at most 500 characters'),
+});
+
+/**
+ * POST /api/v1/admin/loans/:id/pause — pause an active loan (admin only).
+ *
+ * Creates an immutable audit log entry capturing the admin user ID, action
+ * type, reason, and timestamp. The loan status transitions to "paused".
+ *
+ * closes #1242
+ */
+app.post(
+  '/api/v1/admin/loans/:id/pause',
+  timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
+  writeLimiter,
+  asyncHandler(async (req: Request, res: Response) => {
+    const user = (req as any).user as { publicKey?: string; role?: string } | undefined;
+    if (!user || user.role !== 'admin') {
+      return res.status(403).json({ error: 'Forbidden: admin role required' });
+    }
+
+    const validation = pauseLoanSchema.safeParse(req.body);
+    if (!validation.success) {
+      return res.status(400).json({ error: 'Validation failed', details: validation.error.issues });
+    }
+
+    const { reason } = validation.data;
+    const loanId = req.params.id as string;
+    const loan = getLoan(loanId);
+
+    if (!loan) {
+      return res.status(404).json({ error: 'Loan not found' });
+    }
+    if (loan.status === 'paused') {
+      return res.status(409).json({ error: 'Loan is already paused' });
+    }
+    if (loan.status === 'repaid' || loan.status === 'liquidated') {
+      return res.status(409).json({ error: `Cannot pause a ${loan.status} loan` });
+    }
+
+    const updated = updateLoan(loanId, { status: 'paused' });
+
+    // Immutable audit entry — cannot be deleted or modified (closes #1242)
+    insertAuditEntry({
+      userId: user.publicKey ?? 'unknown',
+      action: 'loan.paused',
+      resource: 'loan',
+      resourceId: loanId,
+      requestBody: { reason },
+      ip: req.ip,
+    });
+
+    auditLogger.info('loan.paused', {
+      requestId: (req as any).requestId,
+      loanId,
+      adminId: user.publicKey,
+      reason,
+    });
+
+    invalidateCache('/api/loans');
+    res.json({ paused: true, loanId, reason, timestamp: new Date().toISOString(), loan: updated });
+  })
+);
+
+/**
+ * POST /api/v1/admin/loans/:id/unpause — resume a paused loan (admin only).
+ *
+ * Creates an immutable audit log entry and transitions the loan back to
+ * "active" status.
+ *
+ * closes #1242
+ */
+app.post(
+  '/api/v1/admin/loans/:id/unpause',
+  timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
+  writeLimiter,
+  asyncHandler(async (req: Request, res: Response) => {
+    const user = (req as any).user as { publicKey?: string; role?: string } | undefined;
+    if (!user || user.role !== 'admin') {
+      return res.status(403).json({ error: 'Forbidden: admin role required' });
+    }
+
+    const validation = pauseLoanSchema.safeParse(req.body);
+    if (!validation.success) {
+      return res.status(400).json({ error: 'Validation failed', details: validation.error.issues });
+    }
+
+    const { reason } = validation.data;
+    const loanId = req.params.id as string;
+    const loan = getLoan(loanId);
+
+    if (!loan) {
+      return res.status(404).json({ error: 'Loan not found' });
+    }
+    if (loan.status !== 'paused') {
+      return res.status(409).json({ error: 'Loan is not paused' });
+    }
+
+    const updated = updateLoan(loanId, { status: 'active' });
+
+    // Immutable audit entry — cannot be deleted or modified (closes #1242)
+    insertAuditEntry({
+      userId: user.publicKey ?? 'unknown',
+      action: 'loan.unpaused',
+      resource: 'loan',
+      resourceId: loanId,
+      requestBody: { reason },
+      ip: req.ip,
+    });
+
+    auditLogger.info('loan.unpaused', {
+      requestId: (req as any).requestId,
+      loanId,
+      adminId: user.publicKey,
+      reason,
+    });
+
+    invalidateCache('/api/loans');
+    res.json({ unpaused: true, loanId, reason, timestamp: new Date().toISOString(), loan: updated });
+  })
+);
+
+// ── User Profile ──────────────────────────────────────────────────────────────
+
+/**
+ * @openapi
+ * /profile:
+ *   get:
+ *     tags:
+ *       - profile
+ *     summary: Get the authenticated user's profile
+ *     description: Returns the caller's own profile, including wallet address, display name, join date, and loan/collateral counts. First login auto-creates the underlying profile record.
+ *     operationId: getProfile
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       '200':
+ *         description: Profile found
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               description: User profile summary.
+ *               properties:
+ *                 walletAddress:
+ *                   type: string
+ *                   description: Stellar G... public key
+ *                   example: GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN
+ *                 displayName:
+ *                   type: string
+ *                   description: User-chosen display name
+ *                   example: Alice
+ *                 joinedAt:
+ *                   type: string
+ *                   description: ISO timestamp the profile was first created
+ *                   example: 2026-01-15T10:00:00.000Z
+ *                 loanCount:
+ *                   type: integer
+ *                   description: Total number of loans belonging to this user
+ *                   example: 3
+ *                 collateralCount:
+ *                   type: integer
+ *                   description: Total number of collateral records owned by this user
+ *                   example: 2
+ *       '401':
+ *         $ref: '#/components/responses/Unauthorized'
+ *       '404':
+ *         description: No profile record exists for this user yet
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 error:
+ *                   type: string
+ *                 message:
+ *                   type: string
+ */
+app.get(
+  '/api/v1/profile',
+  asyncHandler(async (req: Request, res: Response) => {
+    const user = (req as any).user as { publicKey?: string } | undefined;
+    if (!user?.publicKey) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+
+    const profile = getProfile(user.publicKey);
+    if (!profile) {
+      return res
+        .status(404)
+        .json({ error: 'Not found', message: 'No profile exists for this user yet' });
+    }
+
+    const { total: loanCount } = listLoans({ borrowerAddress: user.publicKey, page: 1, limit: 1 });
+    const { total: collateralCount } = listCollateral({
+      ownerId: user.publicKey,
+      page: 1,
+      limit: 1,
+    });
+
+    res.json({
+      walletAddress: profile.walletAddress,
+      displayName: profile.displayName,
+      joinedAt: profile.createdAt,
+      loanCount,
+      collateralCount,
+    });
+  })
+);
+
+/**
+ * PATCH /api/v1/profile
+ *
+ * Update the authenticated user's profile.
+ * Accepts partial updates for displayName and notificationPreferences.
+ *
+ * @param displayName - Optional user display name (2-40 characters)
+ * @param notificationPreferences - Optional notification preferences object
+ * @returns Updated profile object
+ */
+app.patch(
+  '/api/v1/profile',
+  timeoutMiddleware(parseInt(config.TIMEOUT_WRITE_MS, 10)),
+  asyncHandler(async (req: Request, res: Response) => {
+    const user = (req as any).user as { publicKey?: string } | undefined;
+    if (!user?.publicKey) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+
+    const updateSchema = z.object({
+      displayName: z.string().min(2, 'displayName must be at least 2 characters').max(40, 'displayName must be at most 40 characters').optional(),
+      notificationPreferences: z.object({
+        loanApproved: z.boolean().optional(),
+        loanRepaid: z.boolean().optional(),
+        liquidationWarning: z.boolean().optional(),
+        loanDisbursed: z.boolean().optional(),
+      }).optional(),
+    });
+
+    const validation = updateSchema.safeParse(req.body);
+    if (!validation.success) {
+      return res.status(400).json({ error: 'Validation failed', details: validation.error.issues });
+    }
+
+    const updates = validation.data;
+    const profile = updateProfile(user.publicKey, updates);
+
+    insertAuditEntry({
+      userId: user.publicKey,
+      action: 'profile.update',
+      resource: 'profile',
+      resourceId: user.publicKey,
+      requestBody: redact(updates),
+      ip: req.ip,
+    });
+
+    auditLogger.info('profile.update', {
+      requestId: (req as any).requestId,
+      userId: user.publicKey,
+    });
+
+    res.json(profile);
+  })
+);
+
 // ── error handler ─────────────────────────────────────────────────────────────
 app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
+  if (res.headersSent) return;
+  const parserError = err as Error & {
+    status?: number;
+    statusCode?: number;
+    type?: string;
+    code?: string;
+  };
+  if (
+    parserError.status === 413 ||
+    parserError.statusCode === 413 ||
+    parserError.type === 'entity.too.large' ||
+    parserError.code === 'LIMIT_FILE_SIZE'
+  ) {
+    return res.status(413).json({ error: 'Payload Too Large' });
+  }
   if (err instanceof PoolExhaustedError) {
     return res.status(503).json({ error: 'Service unavailable: connection pool exhausted' });
   }
   track5xx();
   errorHandler(err, req, res, next);
 });
-
-if (process.env.NODE_ENV !== 'test') {
-  const PORT = parseInt(process.env.PORT || '3001', 10);
-  app.listen(PORT, () => {
-    logger.info(`StellarKraal API running on port ${PORT}`, {
-      port: PORT,
-      environment: process.env.NODE_ENV || 'development',
-      logLevel: process.env.LOG_LEVEL || 'info',
-    });
-  });
-}
 
 const healthFactorTask = scheduleHealthFactorJob();
 scheduleRepaymentReminderJob();
@@ -1670,84 +2492,24 @@ scheduleRepaymentReminderJob();
 
 const SHUTDOWN_TIMEOUT_MS = parseInt(config.SHUTDOWN_TIMEOUT_MS, 10);
 
-async function gracefulShutdown(signal: string): Promise<void> {
-  if (isShuttingDown) {
-    logger.warn('Shutdown already in progress, ignoring signal', { signal });
-    return;
-  }
-
-  isShuttingDown = true;
-  logger.info(`Received ${signal}, starting graceful shutdown...`, { signal });
-
-  // Stop accepting new connections
-  httpServer.close(() => {
-    logger.info('HTTP server closed, no longer accepting connections');
+let httpServer: import('http').Server | undefined;
+if (process.env.NODE_ENV !== 'test') {
+  const PORT = parseInt(process.env.PORT || '3001', 10);
+  httpServer = app.listen(PORT, () => {
+    logger.info(`StellarKraal API running on port ${PORT}`, {
+      port: PORT,
+      environment: process.env.NODE_ENV || 'development',
+      logLevel: process.env.LOG_LEVEL || 'info',
+    });
   });
 
-  // Set a timeout to force shutdown if graceful shutdown takes too long
-  const forceShutdownTimer = setTimeout(() => {
-    logger.error('Graceful shutdown timeout exceeded, forcing exit', {
-      timeoutMs: SHUTDOWN_TIMEOUT_MS,
-    });
-    process.exit(1);
-  }, SHUTDOWN_TIMEOUT_MS);
-
-  try {
-    // Wait for in-flight requests to complete
-    await new Promise<void>((resolve) => {
-      const checkInterval = setInterval(() => {
-        const stats = pool.stats();
-        if (stats.inUse === 0) {
-          clearInterval(checkInterval);
-          resolve();
-        } else {
-          logger.info('Waiting for in-flight requests to complete', {
-            inUse: stats.inUse,
-          });
-        }
-      }, 1000);
-    });
-
-    logger.info('All in-flight requests completed');
-
-    // Close database connections
-    pool.close();
-    logger.info('Database connection pool closed');
-
-    healthFactorTask.stop();
-    logger.info('Health factor job stopped');
-
-    clearTimeout(forceShutdownTimer);
-    logger.info('Graceful shutdown complete');
-    process.exit(0);
-  } catch (error) {
-    logger.error('Error during graceful shutdown', {
-      error: (error as Error).message,
-    });
-    clearTimeout(forceShutdownTimer);
-    process.exit(1);
-  }
+  // Register signal handlers exactly once, after the HTTP server is created.
+  // SHUTDOWN_TIMEOUT_MS is applied uniformly across all startup paths.
+  registerSignalHandlers(httpServer, {
+    shutdownTimeoutMs: SHUTDOWN_TIMEOUT_MS,
+    healthFactorTask,
+  });
 }
-
-// Register signal handlers
-process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
-process.on('SIGINT', () => gracefulShutdown('SIGINT'));
-
-// Handle uncaught errors
-process.on('uncaughtException', (error: Error) => {
-  logger.error('Uncaught exception', {
-    error: error.message,
-    stack: error.stack,
-  });
-  gracefulShutdown('uncaughtException');
-});
-
-process.on('unhandledRejection', (reason: unknown) => {
-  logger.error('Unhandled promise rejection', {
-    reason: reason instanceof Error ? reason.message : String(reason),
-  });
-  gracefulShutdown('unhandledRejection');
-});
 
 // Redirect unversioned routes to v1 with deprecation warning
 app.use('/api', (req: Request, res: Response, next: NextFunction) => {
@@ -1770,8 +2532,3 @@ app.use('/api', (req: Request, res: Response, next: NextFunction) => {
 });
 
 export default app;
-
-// Create HTTP server for graceful shutdown reference
-const httpServer = app.listen(parseInt(config.PORT, 10), () => {
-  logger.info(`Server started on port ${config.PORT}`);
-});

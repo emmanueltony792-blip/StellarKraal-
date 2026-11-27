@@ -1,7 +1,7 @@
 "use client";
 import { useState, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
-import FocusTrap from "focus-trap-react";
+import { useDialogFocus } from "@/hooks/useDialogFocus";
 
 interface OnboardingModalProps {
   isOpen: boolean;
@@ -10,70 +10,73 @@ interface OnboardingModalProps {
 
 const ONBOARDING_STEPS = [
   {
-    title: "Connect Your Wallet",
-    description:
-      "Install the Freighter browser extension and connect your Stellar wallet to get started.",
-    action: "Connect Wallet",
-    actionHref: null,
-    illustration: (
-      <svg width="120" height="120" viewBox="0 0 120 120" fill="none" className="mx-auto">
-        <rect x="30" y="40" width="60" height="40" rx="8" stroke="currentColor" strokeWidth="3" fill="none" />
-        <circle cx="45" cy="55" r="4" fill="currentColor" />
-        <circle cx="60" cy="55" r="4" fill="currentColor" />
-        <circle cx="75" cy="55" r="4" fill="currentColor" />
-        <path d="M40 70 Q60 80 80 70" stroke="currentColor" strokeWidth="2" fill="none" />
-      </svg>
-    ),
-  },
-  {
+    target: "collateral",
     title: "Register Collateral",
-    description:
-      "Add your livestock as collateral. Each animal is appraised and recorded on-chain to back your loan.",
-    action: "Register Collateral",
+    description: "Add your livestock as collateral. Each animal is appraised and recorded on-chain to back your loan.",
+    action: "Next",
     actionHref: "/borrow",
-    illustration: (
-      <svg width="120" height="120" viewBox="0 0 120 120" fill="none" className="mx-auto">
-        <ellipse cx="60" cy="66" rx="25" ry="16" stroke="currentColor" strokeWidth="3" fill="none" />
-        <circle cx="60" cy="42" r="12" stroke="currentColor" strokeWidth="3" fill="none" />
-        <line x1="42" y1="80" x2="40" y2="95" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
-        <line x1="52" y1="82" x2="51" y2="95" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
-        <line x1="68" y1="82" x2="69" y2="95" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
-        <line x1="78" y1="80" x2="80" y2="95" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
-      </svg>
-    ),
+    illustration: null,
   },
   {
-    title: "Apply for a Loan",
-    description:
-      "Request a loan against your registered collateral. Funds are disbursed instantly on the Stellar network.",
-    action: "Apply for a Loan",
+    target: "loan",
+    title: "Request a Loan",
+    description: "Request a loan against your registered collateral and review the transaction before signing.",
+    action: "Next",
     actionHref: "/borrow",
-    illustration: (
-      <svg width="120" height="120" viewBox="0 0 120 120" fill="none" className="mx-auto">
-        <rect x="35" y="45" width="50" height="30" rx="6" stroke="currentColor" strokeWidth="3" fill="none" />
-        <line x1="45" y1="55" x2="75" y2="55" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-        <line x1="45" y1="65" x2="65" y2="65" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-        <circle cx="75" cy="35" r="8" fill="currentColor" fillOpacity="0.2" stroke="currentColor" strokeWidth="2" />
-        <path d="M72 35 L75 38 L78 32" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
-    ),
+    illustration: null,
+  },
+  {
+    target: "health-factor",
+    title: "Monitor Health Factor",
+    description: "Monitor your health factor to understand borrowing safety and act before liquidation risk increases.",
+    action: "Finish",
+    actionHref: null,
+    illustration: null,
   },
 ];
 
 export default function OnboardingModal({ isOpen, onClose }: OnboardingModalProps) {
   const router = useRouter();
   const [currentStep, setCurrentStep] = useState(0);
-  const triggerRef = useRef<Element | null>(null);
+  const [spotlight, setSpotlight] = useState<DOMRect | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+
+  // Focus the step heading, trap Tab within the dialog, and restore focus on
+  // close — Issue #1454.
+  useDialogFocus({
+    isOpen,
+    containerRef: dialogRef,
+    headingRef,
+    onEscape: () => handleSkip(),
+  });
 
   // Reset to first step each time the modal opens
   useEffect(() => {
-    if (isOpen) {
-      setCurrentStep(0);
-      triggerRef.current = document.activeElement;
-    } else {
-      (triggerRef.current as HTMLElement | null)?.focus();
-    }
+    if (isOpen) setCurrentStep(0);
   }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setSpotlight(null);
+      return;
+    }
+
+    const target = document.querySelector(`[data-onboarding-target="${ONBOARDING_STEPS[currentStep].target}"]`);
+    if (!target) {
+      setSpotlight(null);
+      return;
+    }
+
+    const updateSpotlight = () => setSpotlight(target.getBoundingClientRect());
+    updateSpotlight();
+    window.addEventListener("resize", updateSpotlight);
+    window.addEventListener("scroll", updateSpotlight, true);
+    return () => {
+      window.removeEventListener("resize", updateSpotlight);
+      window.removeEventListener("scroll", updateSpotlight, true);
+    };
+  }, [currentStep, isOpen]);
 
   const handleNext = () => {
     if (currentStep < ONBOARDING_STEPS.length - 1) {
@@ -109,23 +112,44 @@ export default function OnboardingModal({ isOpen, onClose }: OnboardingModalProp
   const isLast = currentStep === ONBOARDING_STEPS.length - 1;
 
   return (
-    <FocusTrap active={isOpen} focusTrapOptions={{ allowOutsideClick: true, escapeDeactivates: false }}>
+    <>
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="onboarding-title"
         className="fixed inset-0 bg-brown-900/80 flex items-center justify-center z-50 p-4"
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            e.stopPropagation();
-            onClose();
-          }
-        }}
       >
+        {spotlight ? (
+          <>
+            <div className="fixed inset-x-0 top-0 bg-brown-900/80 pointer-events-none" style={{ height: spotlight.top }} />
+            <div
+              className="fixed inset-y-0 left-0 bg-brown-900/80 pointer-events-none"
+              style={{ width: spotlight.left, top: spotlight.top, height: spotlight.height }}
+            />
+            <div
+              className="fixed inset-y-0 right-0 bg-brown-900/80 pointer-events-none"
+              style={{ left: spotlight.right, top: spotlight.top, height: spotlight.height }}
+            />
+            <div className="fixed inset-x-0 bottom-0 bg-brown-900/80 pointer-events-none" style={{ top: spotlight.bottom }} />
+            <div
+              data-testid="onboarding-spotlight"
+              className="fixed rounded-xl border-2 border-gold pointer-events-none"
+              style={{
+                left: spotlight.left - 6,
+                top: spotlight.top - 6,
+                width: spotlight.width + 12,
+                height: spotlight.height + 12,
+              }}
+            />
+          </>
+        ) : (
+          <div className="fixed inset-0 bg-brown-900/80 pointer-events-none" />
+        )}
         <div className="bg-cream-50 dark:bg-brown-800 rounded-2xl max-w-md w-full p-6 relative">
           <button
             onClick={handleSkip}
-            aria-label="Skip onboarding"
+            aria-label="Close onboarding"
             className="absolute top-4 right-4 text-brown-500 hover:text-brown-700 dark:text-brown-300 dark:hover:text-brown-100 text-xl leading-none"
           >
             ×
@@ -134,7 +158,7 @@ export default function OnboardingModal({ isOpen, onClose }: OnboardingModalProp
         <div className="text-center">
           <div className="mb-6 text-gold-600">{step.illustration}</div>
 
-          <h2 id="onboarding-title" className="text-2xl font-bold text-brown-700 dark:text-cream-50 mb-3">
+          <h2 id="onboarding-title" ref={headingRef} tabIndex={-1} className="text-2xl font-bold text-brown-700 dark:text-cream-50 mb-3">
             {step.title}
           </h2>
 
@@ -168,10 +192,16 @@ export default function OnboardingModal({ isOpen, onClose }: OnboardingModalProp
             >
               {isLast ? step.action : "Next"}
             </button>
+            <button
+              onClick={handleSkip}
+              className="flex-1 px-4 py-2 text-brown-600 dark:text-brown-300 border border-brown-300 dark:border-brown-600 rounded-lg hover:bg-brown-50 dark:hover:bg-brown-700 transition"
+            >
+              Close
+            </button>
           </div>
         </div>
         </div>
       </div>
-    </FocusTrap>
+    </>
   );
 }

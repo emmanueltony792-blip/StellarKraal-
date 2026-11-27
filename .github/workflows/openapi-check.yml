@@ -9,10 +9,20 @@ on:
       - "backend/src/index.ts"
       - "backend/openapi.json"
       - "backend/package.json"
+      - "backend/scripts/sync-openapi-version.js"
+      - "docs/api-changelog.md"
   push:
     branches:
       - main
+      - develop
 
+# Concurrency (issue #1502): group runs by branch/ref so a new push
+# cancels stale, in-progress runs on the same branch (PRs and feature
+# branches). Runs on the default branch (main) are never cancelled so
+# release CI always completes instead of being interrupted.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   validate-spec:
     runs-on: ubuntu-latest
@@ -30,6 +40,18 @@ jobs:
       - name: Validate OpenAPI 3.0 spec (strict)
         run: npx --yes @redocly/cli@1.x lint --extends=recommended backend/openapi.json
 
+      - name: Verify openapi.json is up-to-date with code annotations
+        run: |
+          cd backend
+          npm ci --legacy-peer-deps
+          npm run openapi:generate
+          if [ -n "$(git status --porcelain openapi.json)" ]; then
+            echo "ERROR: openapi.json is stale or out of sync with code annotations. Run 'npm run openapi:generate' in backend directory and commit."
+            git diff openapi.json
+            exit 1
+          fi
+          echo "openapi.json is up-to-date"
+
       - name: Verify info.version matches package.json
         run: |
           PKG_VERSION=$(node -p "require('./backend/package.json').version")
@@ -40,6 +62,57 @@ jobs:
             exit 1
           fi
           echo "info.version matches package.json ($PKG_VERSION)"
+
+  spec-drift-check:
+    name: Spec drift check (generate + diff)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install backend dependencies
+        run: npm ci --legacy-peer-deps
+        working-directory: backend
+
+      - name: Regenerate OpenAPI spec from route annotations
+        run: npm run openapi:generate
+        working-directory: backend
+
+      - name: Sync spec version with package.json
+        run: node scripts/sync-openapi-version.js
+        working-directory: backend
+
+      - name: Fail if generated spec differs from committed spec
+        run: |
+          if ! git diff --exit-code backend/openapi.json; then
+            echo ""
+            echo "================================================================"
+            echo "ERROR: backend/openapi.json is out of sync with route annotations."
+            echo ""
+            echo "The committed spec does not match the spec generated from the"
+            echo "current code. This usually means an endpoint was added or"
+            echo "modified without regenerating the spec."
+            echo ""
+            echo "To fix this, run the following from the repository root:"
+            echo ""
+            echo "  cd backend"
+            echo "  npm run openapi:generate"
+            echo "  node scripts/sync-openapi-version.js"
+            echo "  git add openapi.json"
+            echo "  git commit -m \"chore: regenerate openapi.json\""
+            echo ""
+            echo "Then push your changes. See README.md for details."
+            echo "================================================================"
+            exit 1
+          fi
+          echo "openapi.json is in sync with route annotations."
 
   validate-spec-against-server:
     runs-on: ubuntu-latest
@@ -134,3 +207,43 @@ jobs:
       - name: Stop backend server
         if: always()
         run: kill "$SERVER_PID" 2>/dev/null || true
+
+  check-changelog-staleness:
+    name: Changelog staleness check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fail if openapi.json changed without updating api-changelog.md
+        run: |
+          # Collect the list of files changed in this PR (or the last commit on push)
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+          else
+            BASE="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse --root)"
+            HEAD="HEAD"
+          fi
+
+          CHANGED=$(git diff --name-only "$BASE" "$HEAD")
+
+          SPEC_CHANGED=false
+          CHANGELOG_CHANGED=false
+
+          echo "$CHANGED" | grep -q "^backend/openapi\.json$"  && SPEC_CHANGED=true
+          echo "$CHANGED" | grep -q "^docs/api-changelog\.md$" && CHANGELOG_CHANGED=true
+
+          echo "openapi.json changed:    $SPEC_CHANGED"
+          echo "api-changelog.md changed: $CHANGELOG_CHANGED"
+
+          if [ "$SPEC_CHANGED" = "true" ] && [ "$CHANGELOG_CHANGED" = "false" ]; then
+            echo ""
+            echo "ERROR: backend/openapi.json was modified but docs/api-changelog.md was not updated."
+            echo "Please add an entry to docs/api-changelog.md describing the API change."
+            echo "See the Keep-a-Changelog format in the existing entries for guidance."
+            exit 1
+          fi
+
+          echo "Changelog check passed."

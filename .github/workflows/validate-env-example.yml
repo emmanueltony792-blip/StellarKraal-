@@ -6,13 +6,23 @@ on:
       - "backend/src/config.ts"
       - ".env.example"
       - "scripts/validate-env-example.js"
+      - "docs/guides/environment-variables.md"
+      - "docker-compose*.yml"
       - ".github/workflows/validate-env-example.yml"
   push:
     branches: [main]
     paths:
       - "backend/src/config.ts"
       - ".env.example"
+      - "docker-compose*.yml"
 
+# Concurrency (issue #1502): group runs by branch/ref so a new push
+# cancels stale, in-progress runs on the same branch (PRs and feature
+# branches). Runs on the default branch (main) are never cancelled so
+# release CI always completes instead of being interrupted.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   validate:
     name: Check .env.example vs config.ts

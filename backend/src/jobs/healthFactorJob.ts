@@ -1,11 +1,33 @@
-import cron, { ScheduledTask } from "node-cron";
-import { listActiveLoans, getCollateral, updateLoan } from "../db/store";
+import type { ScheduledTask } from "node-cron";
+import { listActiveLoans, updateLoan } from "../db/store";
+import type { LoanRecord } from "../db/store";
 import logger from "../utils/logger";
 import { fireAlert } from "../utils/alerting";
 import { config } from "../config";
+import {
+  computeHealthFactor,
+  healthFactorService,
+  LIQUIDATION_THRESHOLD_BPS,
+  SCALE,
+} from "../services/healthFactorService";
+import { getOracleService } from "../services/OracleService";
+import { HealthFactorService } from "../services/HealthFactorService";
 
-const LIQUIDATION_THRESHOLD_BPS = 8_000;
-const SCALE = 10_000;
+import {
+  Contract,
+  TransactionBuilder,
+  BASE_FEE,
+  Networks,
+  nativeToScVal,
+  scValToNative,
+} from "@stellar/stellar-sdk";
+import { rpcClient } from "../utils/rpcClient";
+
+const NETWORK_PASSPHRASE =
+  config.NEXT_PUBLIC_NETWORK === "mainnet" ? Networks.PUBLIC : Networks.TESTNET;
+const CONTRACT_ID = config.CONTRACT_ID;
+const SIMULATION_ACCOUNT = "GASPH4OCYOERATXIKLPNURXUP7ISAQU2KWFB5XLUJ3LQHKHOCN3CEGD6";
+
 /** One hour in milliseconds — cooldown between repeated alerts for the same loan. */
 const ALERT_COOLDOWN_MS = 60 * 60 * 1000;
 
@@ -62,63 +84,179 @@ async function maybeAlert(loanId: string, level: "warning" | "critical", hf: num
 }
 
 /**
- * Compute health factor (scaled by 10_000) for a loan.
- * HF = (collateral_value × liq_threshold_bps) / (outstanding × 10_000) × 10_000
- * Returns null when collateral is missing or outstanding is zero.
- * @param collateralValue - Current appraised value of the collateral.
- * @param outstanding - Outstanding loan amount.
- * @returns The health factor scaled by 10,000, or null if inputs are invalid.
+ * Simulate the on-chain `health_factor` contract view call for a loan.
+ * @param loanId - Loan identifier (number or string representation).
+ * @returns The simulated health factor (scaled by 10,000), or null if the RPC call fails or returns empty.
  */
-export function computeHealthFactor(collateralValue: number, outstanding: number): number | null {
-  if (outstanding <= 0 || collateralValue <= 0) return null;
-  return (collateralValue * LIQUIDATION_THRESHOLD_BPS) / (outstanding * SCALE) * SCALE;
+export async function simulateHealthFactor(loanId: string): Promise<number | null> {
+  try {
+    let numericId: bigint;
+    try {
+      numericId = BigInt(loanId);
+    } catch {
+      const digits = loanId.replace(/\D/g, "");
+      numericId = digits.length > 0 ? BigInt(digits) : BigInt(1);
+    }
+
+    const contract = new Contract(CONTRACT_ID);
+    const account = (await rpcClient.getAccount(SIMULATION_ACCOUNT)) as any;
+    const tx = new TransactionBuilder(account, {
+      fee: BASE_FEE,
+      networkPassphrase: NETWORK_PASSPHRASE,
+    })
+      .addOperation(
+        contract.call("health_factor", nativeToScVal(numericId, { type: "u64" }))
+      )
+      .setTimeout(30)
+      .build();
+
+    const sim = await rpcClient.simulateTransaction(tx);
+    const retval = (sim as any)?.result?.retval;
+    if (retval === undefined || retval === null) {
+      return null;
+    }
+    const nativeVal = scValToNative(retval);
+    const hfNum = Number(nativeVal);
+    return Number.isFinite(hfNum) ? hfNum : null;
+  } catch (error) {
+    logger.warn("healthFactorJob: simulateHealthFactor failed", {
+      loanId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
 }
 
 /**
- * Recalculate health factors for all active/at_risk loans, flag those below CRIT
- * threshold, and fire configurable warning/critical alerts with per-loan cooldown.
+ * Recalculate health factors for all active/at_risk loans by querying the on-chain contract,
+ * falling back to the HealthFactorService when the simulation is unavailable,
+ * flag those below CRIT threshold, and fire configurable warning/critical alerts with per-loan cooldown.
  * @returns The number of loan records updated.
  */
-export async function runHealthFactorJob(): Promise<number> {
+export interface HealthFactorEvaluation {
+  updated: number;
+  candidates: Array<LoanRecord & { health_factor: number }>;
+}
+
+/**
+ * Evaluate all active loans using the same on-chain health-factor lookup as the
+ * scheduled job. Updates are optional so administrative dry-runs are read-only.
+ */
+export async function evaluateHealthFactors(options: {
+  applyUpdates?: boolean;
+} = {}): Promise<HealthFactorEvaluation> {
   const start = Date.now();
   logger.info("healthFactorJob: starting");
 
   const loans = listActiveLoans();
   let updated = 0;
+  const candidates: Array<LoanRecord & { health_factor: number }> = [];
+
+  // Fetch TWAP price once for the whole batch (cached, so the per-loan loop is cheap).
+  const oracleAsset = process.env["TWAP_ASSET"] || "default";
+  const oracleService = getOracleService();
+  const twapResult = await oracleService.getTwapPrice(oracleAsset).catch(() => null);
+
+  if (twapResult && !twapResult.isFresh) {
+    logger.warn("healthFactorJob: TWAP price is stale; health factors may be inaccurate", {
+      ageSeconds: twapResult.ageSeconds,
+    });
+  }
 
   for (const loan of loans) {
-    const collateral = getCollateral(loan.collateral_id);
-    const collateralValue = collateral?.appraised_value ?? 0;
-    const hf = computeHealthFactor(collateralValue, loan.amount);
-    const newStatus = hf !== null && hf < SCALE ? "at_risk" : "active";
+    let hf: number | null = null;
+    try {
+      hf = await simulateHealthFactor(loan.id);
+    } catch (err) {
+      logger.warn("healthFactorJob: failed to fetch health factor for loan", {
+        loanId: loan.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      continue;
+    }
 
-    if (loan.health_factor !== hf || loan.status !== newStatus) {
+    if (hf === null) {
+      // Try TWAP-adjusted calculation when on-chain simulation is unavailable (ADR-007).
+      if (twapResult && loan.collateral_value != null && loan.amount > 0) {
+        const collateralCount = (loan as any).collateral_count ?? 1;
+        const twapCollateralValue = collateralCount * twapResult.twapPrice;
+        hf = HealthFactorService.computeHealthFactor({
+          collateralValue: twapCollateralValue > 0 ? twapCollateralValue : loan.collateral_value,
+          debtValue: loan.amount,
+          liquidationThreshold: LIQUIDATION_THRESHOLD_BPS / SCALE,
+        }) * SCALE;
+      } else {
+        // Last resort: fall back to the centralized service.
+        hf = await (healthFactorService.calculateHealthFactor(loan.id) as Promise<number | null>).catch(() => null);
+      }
+    }
+
+    if (hf === null) {
+      // Gracefully skip loan if neither simulation nor local calculation yields a value
+      continue;
+    }
+
+    const newStatus = hf < SCALE ? "at_risk" : "active";
+
+    if (hf < SCALE) {
+      candidates.push({ ...loan, health_factor: hf, status: newStatus });
+    }
+
+    if (options.applyUpdates !== false && (loan.health_factor !== hf || loan.status !== newStatus)) {
+      const previousStatus = loan.status;
       updateLoan(loan.id, { health_factor: hf, status: newStatus });
       updated++;
+
+      // Audit-log every state transition performed by the job.
+      if (previousStatus !== newStatus) {
+        logger.info("healthFactorJob: loan state transition", {
+          loanId: loan.id,
+          previousStatus,
+          newStatus,
+          healthFactor: hf,
+          healthFactorDecimal: (hf / 10_000).toFixed(4),
+          triggeredBy: "health_factor_job",
+        });
+      }
     }
 
     // Fire alerts based on configurable thresholds
-    if (hf !== null) {
-      if (hf < CRIT_THRESHOLD) {
-        await maybeAlert(loan.id, "critical", hf);
-      } else if (hf < WARN_THRESHOLD) {
-        await maybeAlert(loan.id, "warning", hf);
-      }
+    if (hf < CRIT_THRESHOLD) {
+      await maybeAlert(loan.id, "critical", hf);
+    } else if (hf < WARN_THRESHOLD) {
+      await maybeAlert(loan.id, "warning", hf);
     }
   }
 
   const duration = Date.now() - start;
   logger.info("healthFactorJob: completed", { duration_ms: duration, updated });
-  return updated;
+  return { updated, candidates };
+}
+
+export async function runHealthFactorJob(): Promise<number> {
+  const result = await evaluateHealthFactors();
+  return result.updated;
 }
 
 /**
- * Schedule the health factor job to run every hour.
- * Returns the scheduled task so the caller can stop it on shutdown.
- * @returns The scheduled cron task instance.
+ * Schedule the health factor job on a configurable interval (default 5 minutes).
+ * Uses setInterval rather than a fixed cron expression so the interval is
+ * read from HEALTH_FACTOR_JOB_INTERVAL_MS at startup and can be changed via env.
+ * Returns a ScheduledTask-compatible handle with a `stop()` method.
  */
 export function scheduleHealthFactorJob(): ScheduledTask {
-  return cron.schedule("0 * * * *", async () => {
+  const intervalMs = parseInt(config.HEALTH_FACTOR_JOB_INTERVAL_MS, 10);
+
+  logger.info("healthFactorJob: scheduling", { intervalMs });
+
+  // Run once immediately on startup, then on the configured interval.
+  void runHealthFactorJob().catch((err: unknown) => {
+    logger.error("healthFactorJob: unhandled error on startup run", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  });
+
+  const timer = setInterval(async () => {
     try {
       await runHealthFactorJob();
     } catch (err) {
@@ -126,10 +264,18 @@ export function scheduleHealthFactorJob(): ScheduledTask {
         error: err instanceof Error ? err.message : String(err),
       });
     }
-  });
+  }, intervalMs);
+
+  // Return a ScheduledTask-compatible object so existing shutdown code works unchanged.
+  return {
+    stop: () => clearInterval(timer),
+  } as unknown as ScheduledTask;
 }
 
 /** Exported for testing only — clears the per-loan alert cooldown map. */
 export function _resetAlertCooldowns(): void {
   alertCooldowns.clear();
 }
+
+// Re-export the centralized formula so existing importers keep working.
+export { computeHealthFactor, LIQUIDATION_THRESHOLD_BPS };

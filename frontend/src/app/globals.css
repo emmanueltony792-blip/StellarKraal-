@@ -1,99 +1,136 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+/* Tailwind v4 entry point. The project still keeps its theme in the v3-style
+   tailwind.config.js, which @config loads. (The old @tailwind directives are
+   ignored by v4, which left every utility class — and every responsive
+   breakpoint — missing. See #1415.) */
+@import "tailwindcss";
+@config "../../tailwind.config.js";
+
+/* ── Safe Area Inset Support for iOS ── */
+@supports (padding: max(0px)) {
+  .safe-pb {
+    padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  }
+
+  .mobile-bottom-nav {
+    padding-bottom: env(safe-area-inset-bottom);
+    padding-left: env(safe-area-inset-left);
+    padding-right: env(safe-area-inset-right);
+  }
+
+  .mobile-nav-content {
+    padding-bottom: calc(5rem + env(safe-area-inset-bottom));
+  }
+}
+
+@media (min-width: 768px) {
+  .mobile-nav-content {
+    padding-bottom: 0;
+  }
+}
 
 /* ── Light mode CSS variables ── */
 :root {
-  --color-bg: #FEFCF8;
-  --color-bg-secondary: #FDF6EC;
-  --color-bg-card: #FFFFFF;
-  --color-text: #3D2810;
-  --color-text-secondary: #5D3C15;
-  --color-text-muted: #8B5A1F;
-  --color-border: #F0D9B8;
-  --color-border-strong: #D4A05A;
-  --color-gold: #D97706;
-  --color-gold-hover: #B45309;
-  --color-nav-bg: #FEFCF8;
+  --color-bg: #fefcf8;
+  --color-bg-secondary: #fdf6ec;
+  --color-bg-card: #ffffff;
+  --color-text: #3d2810;
+  --color-text-secondary: #5d3c15;
+  --color-text-muted: #8b5a1f;
+  --color-border: #f0d9b8;
+  --color-border-strong: #d4a05a;
+  --color-gold: #d97706;
+  --color-gold-hover: #b45309;
+  --color-nav-bg: #fefcf8;
   --color-nav-border: rgba(61, 40, 16, 0.1);
   --color-skeleton-base: #e8ddd0;
   --color-skeleton-shine: #f5ede0;
 
   /* ── Semantic design tokens — light (#297) ── */
-  --token-primary:          #5D3C15;
-  --token-primary-hover:    #3D2810;
-  --token-on-primary:       #FFFFFF;
-  --token-secondary:        #B45309;
-  --token-secondary-hover:  #92400E;
-  --token-on-secondary:     #FFFFFF;
-  --token-accent:           #D97706;
-  --token-danger:           #DC2626;
-  --token-danger-subtle:    #FEE2E2;
-  --token-on-danger:        #FFFFFF;
-  --token-success:          #16A34A;
-  --token-success-subtle:   #D4F4DD;
-  --token-on-success:       #FFFFFF;
-  --token-warning:          #D97706;
-  --token-warning-subtle:   #FEF3C7;
-  --token-on-warning:       #FFFFFF;
-  --token-surface:          #FDF6EC;
-  --token-surface-raised:   #FFFFFF;
-  --token-text:             #3D2810;
-  --token-text-subtle:      #5D3C15;
-  --token-text-muted:       #8B5A1F;
-  --token-text-inverse:     #FFFFFF;
-  --token-border:           #F0D9B8;
-  --token-border-strong:    #D4A05A;
+  --token-primary: #5d3c15;
+  --token-primary-hover: #3d2810;
+  --token-on-primary: #ffffff;
+  --token-secondary: #b45309;
+  --token-secondary-hover: #92400e;
+  --token-on-secondary: #ffffff;
+  --token-accent: #d97706;
+  --token-danger: #dc2626;
+  --token-danger-subtle: #fee2e2;
+  --token-on-danger: #ffffff;
+  --token-success: #16a34a;
+  --token-success-subtle: #d4f4dd;
+  --token-on-success: #ffffff;
+  --token-warning: #d97706;
+  --token-warning-subtle: #fef3c7;
+  --token-on-warning: #ffffff;
+  --token-surface: #fdf6ec;
+  --token-surface-raised: #ffffff;
+  --token-text: #3d2810;
+  --token-text-subtle: #5d3c15;
+  --token-text-muted: #8b5a1f;
+  --token-text-inverse: #ffffff;
+  --token-border: #f0d9b8;
+  --token-border-strong: #d4a05a;
 }
 
 /* ── Dark mode CSS variables ── */
 .dark {
-  --color-bg: #1A1007;
-  --color-bg-secondary: #2A1B0B;
-  --color-bg-card: #2A1B0B;
-  --color-text: #FDF6EC;
-  --color-text-secondary: #F0D9B8;
-  --color-text-muted: #D4A05A;
-  --color-border: #3D2810;
-  --color-border-strong: #5D3C15;
-  --color-gold: #F8CA47;
-  --color-gold-hover: #FBDC7D;
-  --color-nav-bg: #2A1B0B;
+  --color-bg: #1a1007;
+  --color-bg-secondary: #2a1b0b;
+  --color-bg-card: #2a1b0b;
+  --color-text: #fdf6ec;
+  --color-text-secondary: #f0d9b8;
+  --color-text-muted: #d4a05a;
+  --color-border: #3d2810;
+  --color-border-strong: #5d3c15;
+  --color-gold: #f8ca47;
+  --color-gold-hover: #fbdc7d;
+  --color-nav-bg: #2a1b0b;
   --color-nav-border: rgba(240, 217, 184, 0.1);
-  --color-skeleton-base: #3D2810;
-  --color-skeleton-shine: #5D3C15;
+  --color-skeleton-base: #3d2810;
+  --color-skeleton-shine: #5d3c15;
 
   /* ── Semantic design tokens — dark (#297) ── */
-  --token-primary:          #F0D9B8;
-  --token-primary-hover:    #FDF6EC;
-  --token-on-primary:       #1A1007;
-  --token-secondary:        #FBDC7D;
-  --token-secondary-hover:  #FDEAB3;
-  --token-on-secondary:     #1A1007;
-  --token-accent:           #F8CA47;
-  --token-danger:           #F87171;
-  --token-danger-subtle:    #450A0A;
-  --token-on-danger:        #FFFFFF;
-  --token-success:          #4ADE80;
-  --token-success-subtle:   #052E16;
-  --token-on-success:       #FFFFFF;
-  --token-warning:          #FBD049;
-  --token-warning-subtle:   #451A03;
-  --token-on-warning:       #1A1007;
-  --token-surface:          #2A1B0B;
-  --token-surface-raised:   #2A1B0B;
-  --token-text:             #FDF6EC;
-  --token-text-subtle:      #F0D9B8;
-  --token-text-muted:       #D4A05A;
-  --token-text-inverse:     #1A1007;
-  --token-border:           #3D2810;
-  --token-border-strong:    #5D3C15;
+  --token-primary: #f0d9b8;
+  --token-primary-hover: #fdf6ec;
+  --token-on-primary: #1a1007;
+  --token-secondary: #fbdc7d;
+  --token-secondary-hover: #fdeab3;
+  --token-on-secondary: #1a1007;
+  --token-accent: #f8ca47;
+  --token-danger: #f87171;
+  --token-danger-subtle: #450a0a;
+  --token-on-danger: #1a1007;
+  --token-success: #4ade80;
+  --token-success-subtle: #052e16;
+  --token-on-success: #1a1007;
+  --token-warning: #fbd049;
+  --token-warning-subtle: #451a03;
+  --token-on-warning: #1a1007;
+  --token-surface: #2a1b0b;
+  --token-surface-raised: #2a1b0b;
+  --token-text: #fdf6ec;
+  --token-text-subtle: #f0d9b8;
+  --token-text-muted: #d4a05a;
+  --token-text-inverse: #1a1007;
+  --token-border: #3d2810;
+  --token-border-strong: #5d3c15;
 }
 
 /* ── Base styles using variables ── */
 body {
   background-color: var(--color-bg);
   color: var(--color-text);
+  /* Safety net against page-level sideways scroll on phones (#1415).
+     `clip` (unlike `hidden`) keeps position: sticky working. Wide content
+     such as tables scrolls inside its own container instead. */
+  overflow-x: clip;
+}
+
+/* Media never forces the layout wider than its container (#1415). */
+img,
+video {
+  max-width: 100%;
+  height: auto;
 }
 
 /* ── Dark mode overrides for Tailwind utility classes ──
@@ -144,10 +181,29 @@ body {
   --tw-shadow-color: rgba(0, 0, 0, 0.5);
 }
 
+/* ── WCAG AA contrast fixes (#1090) ──────────────────────────────────────────
+   brown-400 (#B8803D) = 3.1:1 on white — FAILS AA normal-text (need ≥ 4.5:1).
+   Remap `.text-brown-400` to brown-500 (#8B5A1F = 5.87:1) in light mode.
+   In dark mode the original light value is fine on dark surfaces, so we leave
+   dark:text-brown-400 / dark:text-gold-400 unchanged (they sit on dark bg).
+
+   All other text shades in use (brown-500+, gold-600+) already meet AA.
+   Run `npm run test:a11y` to verify zero axe-core contrast violations.
+*/
+:root .text-brown-400,
+:root [class~='text-brown-400'] {
+  /* Upgrades light-mode brown-400 → brown-500 (5.87:1 on cream) */
+  color: #8b5a1f !important;
+}
+
 /* ── Skeleton shimmer ── */
 @keyframes shimmer {
-  0% { background-position: -200% 0; }
-  100% { background-position: 200% 0; }
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
 }
 
 .skeleton-shimmer {
@@ -161,35 +217,68 @@ body {
   animation: shimmer 1.4s ease-in-out infinite;
 }
 
-/* ── Typography component classes (#298) ── */
+/* Reduced-motion: keep the colour but stop the sweep animation */
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-shimmer {
+    animation: none;
+    background: var(--color-skeleton-base);
+    background-size: 100% 100%;
+  }
+}
+
+/* ── Health factor flash animation (#868) ───────────────────────────────────── */
+@keyframes flashHighlight {
+  0% {
+    background-color: rgba(217, 119, 6, 0.25);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+@keyframes fadeOut {
+  0% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+/* ── Typography component classes (#298, #788 responsive) ── */
 @layer components {
+  /* h1 — fluid: 1.75rem (mobile) → 2.75rem (desktop) */
   .text-h1 {
-    font-size: 2.25rem;
-    line-height: 2.5rem;
+    font-size: clamp(1.75rem, 4vw + 0.5rem, 2.75rem);
+    line-height: 1.15;
     font-weight: 700;
     color: var(--token-text);
   }
+  /* h2 — fluid: 1.375rem → 2.25rem */
   .text-h2 {
-    font-size: 1.875rem;
-    line-height: 2.25rem;
+    font-size: clamp(1.375rem, 3vw + 0.5rem, 2.25rem);
+    line-height: 1.2;
     font-weight: 700;
     color: var(--token-text);
   }
+  /* h3 — fluid: 1.125rem → 1.75rem */
   .text-h3 {
-    font-size: 1.5rem;
-    line-height: 2rem;
+    font-size: clamp(1.125rem, 2.5vw + 0.25rem, 1.75rem);
+    line-height: 1.3;
     font-weight: 600;
     color: var(--token-text);
   }
+  /* h4 — fluid: 1rem → 1.375rem */
   .text-h4 {
-    font-size: 1.25rem;
-    line-height: 1.75rem;
+    font-size: clamp(1rem, 1.5vw + 0.25rem, 1.375rem);
+    line-height: 1.4;
     font-weight: 600;
     color: var(--token-text);
   }
+  /* body — fluid: 0.9375rem → 1.0625rem */
   .text-body {
-    font-size: 1rem;
-    line-height: 1.5rem;
+    font-size: clamp(0.9375rem, 1vw + 0.25rem, 1.0625rem);
+    line-height: 1.6;
     font-weight: 400;
     color: var(--token-text);
   }
@@ -210,6 +299,95 @@ body {
     line-height: 1.25rem;
     font-weight: 500;
     color: var(--token-text-subtle);
+  }
+}
+
+/* ── Focus-visible ring — closes #782 ──────────────────────────────────────
+   Provides a consistent, high-contrast focus ring for keyboard navigation
+   across all interactive elements (buttons, links, inputs, selects, textareas).
+
+   Rules:
+   • Uses :focus-visible so mouse users do NOT see the ring.
+   • Ring colour: --token-accent (gold, 4.5:1+ on the nav/page backgrounds).
+   • Offset: 2 px so the ring sits outside the element border.
+   • No outline:none is applied anywhere without a replacement ring style.
+   • Works in both light and dark mode via CSS custom properties.
+*/
+
+*:focus-visible {
+  outline: 3px solid var(--token-accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* Suppress the legacy :focus ring that some browsers still show */
+*:focus:not(:focus-visible) {
+  outline: none;
+}
+
+/* Stronger ring for dark mode where the gold needs more pop */
+.dark *:focus-visible {
+  outline-color: var(--token-accent);
+}
+
+/* ── WalletConnect state-transition fade (#808) ──────────────────────────────
+   150 ms fade used whenever WalletConnect switches between states.
+   Respects prefers-reduced-motion: the animation collapses to instant when
+   the user has requested reduced motion.
+*/
+@keyframes wc-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.wc-fade {
+  animation: wc-fade-in 150ms ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wc-fade {
+    animation: none;
+  }
+}
+
+/* ── Button ripple effect (#809) ─────────────────────────────────────────────
+   Applied via the `.btn-ripple` utility class on Button components.
+   The ripple element is injected by JS (useRipple hook) and animated here.
+   Duration: 400 ms. Colour: white 30% opacity.
+   Disabled for prefers-reduced-motion users.
+*/
+@keyframes ripple-expand {
+  from {
+    transform: scale(0);
+    opacity: 0.3;
+  }
+  to {
+    transform: scale(4);
+    opacity: 0;
+  }
+}
+
+.btn-ripple {
+  position: relative;
+  overflow: hidden;
+}
+
+.btn-ripple .ripple-wave {
+  position: absolute;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.3);
+  pointer-events: none;
+  animation: ripple-expand 400ms ease-out forwards;
+  transform-origin: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn-ripple .ripple-wave {
+    display: none;
   }
 }
 
@@ -243,3 +421,653 @@ body {
 .toast-exit {
   animation: toast-fade-out 0.3s ease-in forwards;
 }
+
+/* ── High Contrast Mode Support (Windows Forced Colors) ── */
+@supports (forced-colors: active) {
+  /* Ensure all interactive elements are visible in high contrast mode */
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    border-color: CanvasText;
+    color: CanvasText;
+    background-color: Canvas;
+  }
+
+  button:hover,
+  a:hover,
+  button:focus,
+  a:focus {
+    background-color: Highlight;
+    color: HighlightText;
+    border-color: HighlightText;
+  }
+
+  /* Add forced borders for separators instead of background-only styling */
+  hr,
+  .border,
+  [class*='border-'],
+  .divide-y > * + *,
+  .divide-x > * + * {
+    border-color: CanvasText !important;
+  }
+
+  /* Ensure backgrounds don't obscure text in high contrast mode */
+  [class*='bg-'],
+  .shadow-sm,
+  .shadow,
+  .shadow-md,
+  .shadow-lg {
+    forced-color-adjust: none;
+    border: 1px solid CanvasText;
+  }
+
+  /* Icon-only buttons need visible text or aria-labels in high contrast mode */
+  button:not(:has(span:not([aria-hidden='true']))) {
+    outline: 2px solid CanvasText;
+    outline-offset: 2px;
+  }
+
+  /* Ensure form elements are properly styled */
+  input:invalid,
+  textarea:invalid,
+  select:invalid {
+    border-color: CanvasText;
+    outline: 2px solid CanvasText;
+    outline-offset: 1px;
+  }
+
+  /* Improve visibility of focus states */
+  *:focus-visible {
+    outline: 3px solid CanvasText;
+    outline-offset: 2px;
+  }
+}
+
+/* ── Print stylesheet (#811) ─────────────────────────────────────────────────
+   Applied when the user prints or uses print-preview in Chrome / Firefox.
+   Goals:
+   - Hide navigation, sidebars, action buttons, toasts, and interactive UI.
+   - Show loan summary, collateral details, amounts, and dates cleanly.
+   - Inject a brand header (StellarKraal) and a print date footer on every page.
+   - Does NOT affect screen display.
+*/
+@media print {
+  /* ── Force white background / black text for readability ── */
+  * {
+    background: white !important;
+    color: black !important;
+    box-shadow: none !important;
+    text-shadow: none !important;
+  }
+
+  /* ── Hide non-printable chrome ── */
+  nav,
+  aside,
+  header,
+  footer,
+  [data-print="hide"],
+  .no-print,
+  /* Navbar and utility nav */
+  #main-content > nav,
+  [aria-label="Main navigation"],
+  /* Mobile bottom nav */
+  .mobile-bottom-nav,
+  /* Toasts / notifications */
+  [role="status"][aria-live],
+  [role="alert"][aria-live="polite"],
+  .toast-container,
+  /* Action / CTA buttons */
+  button:not([data-print="show"]),
+  /* Sidebar */
+  [role="complementary"],
+  /* Skip-to-content link */
+  a[href="#main-content"],
+  /* Offline / network banners */
+  .offline-banner,
+  /* Theme toggle */
+  .theme-toggle,
+  /* Search / filter bar */
+  .search-filter-bar,
+  /* Pagination controls */
+  .pagination,
+  /* Wallet connect widget outside the loan summary */
+  .wallet-connect-widget {
+    display: none !important;
+  }
+
+  /* ── Page setup ── */
+  @page {
+    margin: 1.5cm;
+    size: A4 portrait;
+  }
+
+  /* ── Brand header — printed at the top of every page ── */
+  body::before {
+    content: 'StellarKraal — Livestock Micro-Lending';
+    display: block;
+    font-size: 1rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    border-bottom: 1px solid #ccc;
+    padding-bottom: 0.5rem;
+    margin-bottom: 1rem;
+  }
+
+  /* ── Print date footer — printed at the bottom of every page ── */
+  body::after {
+    content: 'Printed: ' attr(data-print-date);
+    display: block;
+    font-size: 0.75rem;
+    color: #666 !important;
+    border-top: 1px solid #ccc;
+    padding-top: 0.5rem;
+    margin-top: 1rem;
+    text-align: right;
+  }
+
+  /* ── Loan / collateral summary content ── */
+  /* Ensure content fills the page width */
+  main,
+  #main-content,
+  [data-print='content'] {
+    width: 100% !important;
+    max-width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  /* Keep loan cards readable */
+  .loan-summary-card,
+  .collateral-detail-card,
+  [data-print='show'] {
+    break-inside: avoid;
+    border: 1px solid #ccc !important;
+    border-radius: 0 !important;
+    margin-bottom: 1rem;
+    padding: 0.75rem !important;
+    page-break-inside: avoid;
+  }
+
+  /* ── Loan summary specific print layout — #1096 ── */
+
+  /* Loan summary section wrapper — targets LoanSummaryCards and LoanDetail */
+  .loan-summary-print,
+  [data-print-section='loan-summary'] {
+    display: block !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  /* Loan summary table: clear layout for principal, status, dates, health factor */
+  .loan-summary-print table,
+  [data-print-section='loan-summary'] table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-bottom: 1rem;
+    font-size: 0.875rem;
+  }
+
+  .loan-summary-print th,
+  .loan-summary-print td,
+  [data-print-section='loan-summary'] th,
+  [data-print-section='loan-summary'] td {
+    border: 1px solid #999;
+    padding: 0.5rem 0.625rem;
+    text-align: left;
+  }
+
+  .loan-summary-print th,
+  [data-print-section='loan-summary'] th {
+    background: #f5f5f5 !important;
+    font-weight: 600;
+    font-size: 0.8125rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #333 !important;
+  }
+
+  /* Key fields row highlight */
+  .loan-summary-print tr.loan-summary-highlight td,
+  [data-print-section='loan-summary'] tr.loan-summary-highlight td {
+    background: #fefaf3 !important;
+    font-weight: 600;
+  }
+
+  /* Health factor — keep colour cues in greyscale print */
+  .loan-summary-print .health-factor-safe,
+  [data-print-section='loan-summary'] .health-factor-safe {
+    font-weight: 700;
+  }
+
+  /* Loan amount — large, prominent */
+  .loan-summary-print .loan-amount-print,
+  [data-print-section='loan-summary'] .loan-amount-print {
+    font-size: 1.125rem;
+    font-weight: 700;
+  }
+
+  /* Status badge — readable text only */
+  .loan-summary-print .status-badge,
+  [data-print-section='loan-summary'] .status-badge {
+    border: 1px solid #999 !important;
+    background: none !important;
+    padding: 0.125rem 0.375rem;
+    border-radius: 0.25rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    text-transform: uppercase;
+  }
+
+  /* Hide action buttons and health gauge animation inside loan summary */
+  .loan-summary-print button,
+  .loan-summary-print [role='progressbar'],
+  .loan-summary-print canvas,
+  [data-print-section='loan-summary'] button,
+  [data-print-section='loan-summary'] [role='progressbar'],
+  [data-print-section='loan-summary'] canvas {
+    display: none !important;
+  }
+
+  /* Collateral detail card inside loan summary */
+  .loan-summary-print .collateral-print-row,
+  [data-print-section='loan-summary'] .collateral-print-row {
+    border-top: 1px solid #ccc;
+    padding-top: 0.5rem;
+    margin-top: 0.5rem;
+  }
+
+  /* ── End loan summary print styles — #1096 ── */
+
+  /* Tables inside loan summaries */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+
+  th,
+  td {
+    border: 1px solid #ccc;
+    padding: 0.375rem 0.5rem;
+    text-align: left;
+    font-size: 0.875rem;
+  }
+
+  /* Links — show URL inline for printed copies */
+  a[href]::after {
+    content: ' (' attr(href) ')';
+    font-size: 0.75rem;
+    color: #444 !important;
+  }
+
+  /* Don't append URL for internal / anchor links */
+  a[href^='#']::after,
+  a[href^='/']::after {
+    content: '';
+  }
+
+  /* Avoid page breaks inside key sections */
+  h1,
+  h2,
+  h3 {
+    page-break-after: avoid;
+    break-after: avoid;
+  }
+
+  img {
+    max-width: 96px !important;
+    max-height: 96px !important;
+  }
+
+  /* ── Ensure charts and dynamic visuals don't break the layout ── */
+  canvas,
+  svg {
+    max-width: 100% !important;
+  }
+}
+
+/* ── Density tokens (#816) ────────────────────────────────────────────────────
+   Applied as data-density on <html> via useDensity hook.
+   All list views, tables, and cards should use these tokens for padding and
+   font size instead of hard-coded Tailwind classes wherever density matters.
+*/
+
+/* Default (comfortable) */
+:root {
+  --density-cell-py: 0.75rem; /* vertical cell padding */
+  --density-cell-px: 1rem; /* horizontal cell padding */
+  --density-row-gap: 0.75rem; /* gap between rows in lists */
+  --density-font-size: 0.875rem; /* table / list body text */
+}
+
+/* Compact: tighter padding, smaller text */
+[data-density='compact'] {
+  --density-cell-py: 0.375rem;
+  --density-cell-px: 0.625rem;
+  --density-row-gap: 0.375rem;
+  --density-font-size: 0.8125rem;
+}
+
+/* Spacious: extra padding, larger tap targets */
+[data-density='spacious'] {
+  --density-cell-py: 1.25rem;
+  --density-cell-px: 1.5rem;
+  --density-row-gap: 1.25rem;
+  --density-font-size: 1rem;
+}
+
+/* Utility classes that consume the tokens */
+@layer components {
+  .density-cell {
+    padding-top: var(--density-cell-py);
+    padding-bottom: var(--density-cell-py);
+    padding-left: var(--density-cell-px);
+    padding-right: var(--density-cell-px);
+    font-size: var(--density-font-size);
+  }
+
+  .density-row-gap {
+    gap: var(--density-row-gap);
+  }
+}
+
+/* ── Dot-grid pattern for hero sections ── */
+.dot-grid {
+  background-image: radial-gradient(var(--token-border) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/* ── Micro-animations (#1470) ────────────────────────────────────────────────
+   Purposeful motion feedback for interactions:
+   • `.animate-fade-slide-in` — list items fade + slide in on load / addition.
+   • `.panel-transition` — smooth height/opacity transition for panels and
+     accordions (pair with a height change, e.g. via grid-template-rows or
+     max-height, to animate expansion).
+   All motion is disabled under prefers-reduced-motion (see block below).
+*/
+@keyframes fade-slide-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-slide-in {
+  animation: fade-slide-in 200ms ease-out both;
+}
+
+.panel-transition {
+  overflow: hidden;
+  transition:
+    height 200ms ease-out,
+    max-height 200ms ease-out,
+    opacity 200ms ease-out;
+}
+
+/* Reduced-motion: disable all micro-animations and transitions globally */
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-slide-in {
+    animation: none;
+  }
+
+  .panel-transition {
+    transition: none;
+  }
+}
+
+/* ── Print / Save as PDF layout (#1247) ──────────────────────────────────────
+   Optimised layout for the loan detail page when the browser's print
+   dialog is triggered (including "Save as PDF").
+
+   Rules:
+   • Navigation, filters, action buttons, and interactive widgets are hidden.
+   • The loan data table, collateral details, and health factor are preserved.
+   • StellarKraal branding (logo text + footer) is injected via ::before/::after.
+   • Forced black-on-white colours so the printout looks clean on any printer.
+   • Tested in Chrome and Firefox print preview.
+*/
+@media print {
+  /* ── Hide non-print elements ── */
+  nav,
+  header,
+  .print\:hidden,
+  [data-print="hidden"],
+  [role="toolbar"],
+  .mobile-bottom-nav,
+  .fixed,
+  button,
+  [role="button"],
+  footer {
+    display: none !important;
+  }
+
+  /* ── Page setup ── */
+  @page {
+    size: A4 portrait;
+    margin: 20mm 15mm;
+  }
+
+  /* ── Reset body for print ── */
+  body {
+    background: white !important;
+    color: black !important;
+    font-size: 11pt;
+    line-height: 1.5;
+  }
+
+  /* ── Container resets ── */
+  .print\:block,
+  [data-print="block"] {
+    display: block !important;
+  }
+
+  main {
+    max-width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  /* ── Cards / panels ── */
+  .shadow,
+  .shadow-md,
+  .shadow-lg {
+    box-shadow: none !important;
+  }
+
+  .rounded-2xl,
+  .rounded-xl,
+  .rounded-lg {
+    border-radius: 4px !important;
+  }
+
+  /* ── Prevent orphaned headings ── */
+  h1, h2, h3 {
+    page-break-after: avoid;
+    color: black !important;
+  }
+
+  /* ── Print header: StellarKraal logo ── */
+  .print-header::before {
+    content: 'StellarKraal — Livestock Loan Agreement';
+    display: block;
+    font-size: 16pt;
+    font-weight: 700;
+    margin-bottom: 8mm;
+    padding-bottom: 4mm;
+    border-bottom: 2px solid #333;
+    color: black;
+  }
+
+  /* ── Print footer: printed date ── */
+  .print-header::after {
+    content: 'Printed: ' attr(data-print-date);
+    display: block;
+    font-size: 9pt;
+    color: #555;
+    margin-top: 2mm;
+  }
+
+  /* ── Force colours for data tables ── */
+  dl dt, dl dd, p, span {
+    color: black !important;
+  }
+
+  /* ── Health factor gauge: hide animated SVG, show text value ── */
+  [data-testid="health-factor-section"] canvas,
+  [data-testid="health-factor-section"] svg {
+    display: none;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+}
+
+/* ── Print / Save as PDF layout (#1247) ──────────────────────────────────────
+   Optimised layout for the loan detail page when the browser's print dialog
+   is triggered (including "Save as PDF").
+
+   Rules:
+   • Navigation, filters, and action buttons are hidden.
+   • Loan ID, borrower address, collateral details, amount, dates, status are kept.
+   • StellarKraal logo and date are injected via CSS ::before/::after on .print-header.
+   • Forced black-on-white colours for clean output on any printer.
+   • Tested in Chrome and Firefox print preview.
+*/
+@media print {
+  /* ── Hide non-print elements ── */
+  nav,
+  header,
+  .print\:hidden,
+  [data-print="hidden"],
+  [role="toolbar"],
+  .mobile-bottom-nav,
+  .fixed,
+  button,
+  [role="button"],
+  footer,
+  [data-testid="health-factor-section"] canvas {
+    display: none !important;
+  }
+
+  /* ── Page setup ── */
+  @page {
+    size: A4 portrait;
+    margin: 20mm 15mm;
+  }
+
+  /* ── Reset body ── */
+  body {
+    background: white !important;
+    color: black !important;
+    font-size: 11pt;
+    line-height: 1.5;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  /* ── Show print-only elements ── */
+  .print-only {
+    display: block !important;
+  }
+
+  /* ── Container resets ── */
+  main {
+    max-width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  /* ── Remove decorative shadows and heavy radii ── */
+  .shadow,
+  .shadow-md,
+  .shadow-lg {
+    box-shadow: none !important;
+  }
+
+  .rounded-2xl,
+  .rounded-xl,
+  .rounded-lg {
+    border-radius: 4px !important;
+    border: 1px solid #ccc !important;
+  }
+
+  /* ── Prevent orphaned headings ── */
+  h1, h2, h3 {
+    page-break-after: avoid;
+    color: black !important;
+  }
+
+  /* ── Print header: StellarKraal branding injected before main content ── */
+  .print-header::before {
+    content: 'StellarKraal — Livestock Loan Agreement';
+    display: block;
+    font-size: 16pt;
+    font-weight: 700;
+    margin-bottom: 6mm;
+    padding-bottom: 3mm;
+    border-bottom: 2px solid #333;
+    color: black;
+  }
+
+  /* ── Print footer: printed date from data attribute ── */
+  .print-header::after {
+    content: 'Printed: ' attr(data-print-date);
+    display: block;
+    font-size: 9pt;
+    color: #555;
+    margin-top: 2mm;
+    margin-bottom: 6mm;
+  }
+
+  /* ── Force all text to black ── */
+  dl dt, dl dd, p, span, li, td, th {
+    color: black !important;
+  }
+
+  /* ── Health factor gauge: hide SVG animation, show text fallback ── */
+  [data-testid="health-factor-section"] svg {
+    display: none;
+  }
+
+  .health-factor-print-value {
+    display: block !important;
+  }
+}
+
+/* ── RTL / logical-property baseline (#1524) ───────────────────────────────
+   These utilities translate common directional padding/margin/text classes
+   into CSS logical properties so the layout mirrors correctly when
+   dir="rtl" is applied to <html>. Components should use these classes (or
+   the equivalent Tailwind logical utilities) instead of hard-coded
+   padding-left / margin-right / text-align: left declarations.
+   ────────────────────────────────────────────────────────────────────────── */
+
+/* Inline padding helpers (replaces pl-*/pr-* where direction matters) */
+.ps-4  { padding-inline-start: 1rem; }
+.pe-4  { padding-inline-end:   1rem; }
+.ps-6  { padding-inline-start: 1.5rem; }
+.pe-6  { padding-inline-end:   1.5rem; }
+
+/* Inline margin helpers */
+.ms-auto { margin-inline-start: auto; }
+.me-auto { margin-inline-end:   auto; }
+.ms-2    { margin-inline-start: 0.5rem; }
+.me-2    { margin-inline-end:   0.5rem; }
+
+/* Logical border sides */
+.border-s { border-inline-start-width: 1px; }
+.border-e { border-inline-end-width:   1px; }
+
+/* Text alignment that respects document direction */
+.text-start { text-align: start; }
+.text-end   { text-align: end; }
+
+/* RTL-safe float for inline elements (avoid; prefer flex instead) */
+[dir='rtl'] .float-left-ltr  { float: right; }
+[dir='rtl'] .float-right-ltr { float: left; }

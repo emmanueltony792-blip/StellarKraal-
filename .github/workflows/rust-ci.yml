@@ -17,6 +17,13 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Concurrency (issue #1502): group runs by branch/ref so a new push
+# cancels stale, in-progress runs on the same branch (PRs and feature
+# branches). Runs on the default branch (main) are never cancelled so
+# release CI always completes instead of being interrupted.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   test:
     name: Test Soroban Contracts
@@ -55,14 +62,24 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-build-target-
 
-      - name: Build Soroban contract (release)
+      - name: Build Soroban contract (release, stellarkraal)
         run: |
           cd contracts/stellarkraal
           cargo build --release
 
-      - name: Run tests
+      - name: Run tests (stellarkraal)
         run: |
           cd contracts/stellarkraal
+          cargo test
+
+      - name: Build Soroban contract (release, lottery)
+        run: |
+          cd contracts/lottery
+          cargo build --release
+
+      - name: Run tests (lottery)
+        run: |
+          cd contracts/lottery
           cargo test
 
       - name: Install nightly Rust (fuzz)

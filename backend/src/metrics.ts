@@ -34,6 +34,18 @@ export const rpcCallDurationSeconds = new Histogram({
   registers: [registry],
 });
 
+/**
+ * Contract invocation latency in seconds.
+ * Labels: operation (request_loan, repay_loan, liquidate), status (success/error)
+ */
+export const contractInvocationDurationSeconds = new Histogram({
+  name: "contract_invocation_duration_seconds",
+  help: "Soroban contract invocation duration in seconds",
+  labelNames: ["operation", "status"] as const,
+  buckets: [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
+  registers: [registry],
+});
+
 // ── DB Connection Pool metrics ────────────────────────────────────────────────
 
 /** Total number of connections acquired from the pool since process start. */
@@ -60,3 +72,190 @@ export const dbPoolWaitMs = new Histogram({
   buckets: [0, 1, 5, 10, 25, 50, 100, 250, 500],
   registers: [registry],
 });
+
+// ── Loan Lifecycle Metrics ────────────────────────────────────────────────────
+
+/**
+ * Total number of loans created.
+ * Labels: collateral_type (animal type), status (initial status)
+ */
+export const loanCreatedTotal = new Counter({
+  name: "loan_created_total",
+  help: "Total number of loans created",
+  labelNames: ["collateral_type", "status"] as const,
+  registers: [registry],
+});
+
+/**
+ * Total amount of loans repaid (in stroops).
+ * Labels: collateral_type (animal type), status (after repayment)
+ */
+export const loanRepaidTotal = new Counter({
+  name: "loan_repaid_total",
+  help: "Total amount of loans repaid in stroops",
+  labelNames: ["collateral_type", "status"] as const,
+  registers: [registry],
+});
+
+/**
+ * Total number of loans liquidated.
+ * Labels: collateral_type (animal type), status (liquidated)
+ */
+export const loanLiquidatedTotal = new Counter({
+  name: "loan_liquidated_total",
+  help: "Total number of loans liquidated",
+  labelNames: ["collateral_type", "status"] as const,
+  registers: [registry],
+});
+
+// ── Active loan gauge ─────────────────────────────────────────────────────────
+
+/** Label values for the `state` label on {@link activeLoansTotal}. */
+export type ActiveLoanState = "Active" | "AtRisk";
+
+/**
+ * Number of open loans, segmented by state.
+ * Labels: state (Active, AtRisk)
+ *
+ * Refreshed on every `/metrics` scrape via {@link updateActiveLoansGauge}.
+ */
+export const activeLoansTotal = new Gauge({
+  name: "active_loans_total",
+  help: "Number of open loans segmented by state (Active, AtRisk)",
+  labelNames: ["state"] as const,
+  registers: [registry],
+});
+
+/**
+ * Recompute {@link activeLoansTotal} from a list of loans. Loans in any status
+ * other than `active` / `at_risk` are ignored. Both label values are always
+ * set (to 0 when empty) so the series never disappears from Prometheus.
+ */
+export function updateActiveLoansGauge(loans: ReadonlyArray<{ status: string }>): void {
+  let active = 0;
+  let atRisk = 0;
+  for (const loan of loans) {
+    if (loan.status === "active") active++;
+    else if (loan.status === "at_risk") atRisk++;
+  }
+  activeLoansTotal.set({ state: "Active" }, active);
+  activeLoansTotal.set({ state: "AtRisk" }, atRisk);
+}
+
+// ── Business-level metrics (stellarkraal_ prefix) ──────────────────────────────
+//
+// The metrics below use the `stellarkraal_` prefix to distinguish them from
+// the infrastructure-level metrics above. They provide business-level
+// observability for loan state transitions, contract RPC call durations,
+// and active loan counts, and are referenced by the SLO alert rules in
+// observability/prometheus-rules.yml.
+
+/**
+ * Total number of loan state transitions.
+ * Labels: from_state, to_state
+ *
+ * Incremented inside {@link logLoanStateTransition} (loanStateMachine.ts) on
+ * every valid status change, covering both the state-machine `transition()`
+ * path and the direct `updateLoan()` store path.
+ */
+export const stellarkraalLoanStateTransitionsTotal = new Counter({
+  name: "stellarkraal_loan_state_transitions_total",
+  help: "Total number of loan state transitions",
+  labelNames: ["from_state", "to_state"] as const,
+  registers: [registry],
+});
+
+/**
+ * Duration of Soroban contract RPC calls in seconds, labelled by business
+ * operation.
+ * Labels: operation (request_loan, repay_loan, liquidate, get_loan,
+ *         health_factor, get_twap_data, get_fee_config), status (success, error)
+ *
+ * Use {@link timeStellarkraalContractRpc} to record a call.
+ */
+export const stellarkraalContractRpcDurationSeconds = new Histogram({
+  name: "stellarkraal_contract_rpc_duration_seconds",
+  help: "Soroban contract RPC call duration in seconds by operation",
+  labelNames: ["operation", "status"] as const,
+  buckets: [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
+  registers: [registry],
+});
+
+/**
+ * Run `fn` and record its duration in
+ * {@link stellarkraalContractRpcDurationSeconds} under the given `operation`,
+ * labelled `success` or `error`.
+ */
+export async function timeStellarkraalContractRpc<T>(
+  operation: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const end = stellarkraalContractRpcDurationSeconds.startTimer({ operation });
+  try {
+    const result = await fn();
+    end({ status: "success" });
+    return result;
+  } catch (err) {
+    end({ status: "error" });
+    throw err;
+  }
+}
+
+/**
+ * Current total number of active loans (status `active` or `at_risk`).
+ *
+ * Unlike {@link activeLoansTotal} (which segments by state), this is a single
+ * scalar gauge reflecting the overall active loan count. It is referenced by
+ * the SLO alert rules and refreshed on every `/metrics` scrape via
+ * {@link updateStellarkraalActiveLoansGauge}.
+ */
+export const stellarkraalActiveLoansTotal = new Gauge({
+  name: "stellarkraal_active_loans_total",
+  help: "Current number of active loans (active + at_risk)",
+  registers: [registry],
+});
+
+/**
+ * Recompute {@link stellarkraalActiveLoansTotal} from a list of loans.
+ * Counts loans whose status is `active` or `at_risk`.
+ */
+export function updateStellarkraalActiveLoansGauge(
+  loans: ReadonlyArray<{ status: string }>
+): void {
+  let count = 0;
+  for (const loan of loans) {
+    if (loan.status === "active" || loan.status === "at_risk") count++;
+  }
+  stellarkraalActiveLoansTotal.set(count);
+}
+
+// ── Soroban RPC latency ───────────────────────────────────────────────────────
+
+/**
+ * Latency of individual Soroban RPC calls in seconds.
+ * Labels: method (getAccount, prepareTransaction, simulateTransaction, ...),
+ *         status (success, error)
+ */
+export const contractRpcDurationSeconds = new Histogram({
+  name: "contract_rpc_duration_seconds",
+  help: "Soroban RPC call latency in seconds",
+  labelNames: ["method", "status"] as const,
+  buckets: [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
+  registers: [registry],
+});
+
+/**
+ * Run `fn` and record its duration in {@link contractRpcDurationSeconds}
+ * under the given RPC `method`, labelled `success` or `error`.
+ */
+export async function timeContractRpc<T>(method: string, fn: () => Promise<T>): Promise<T> {
+  const end = contractRpcDurationSeconds.startTimer({ method });
+  try {
+    const result = await fn();
+    end({ status: "success" });
+    return result;
+  } catch (err) {
+    end({ status: "error" });
+    throw err;
+  }
+}

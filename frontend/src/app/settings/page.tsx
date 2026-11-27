@@ -1,6 +1,9 @@
 import type { Metadata } from "next";
 import CurrencySettings from "@/components/CurrencySettings";
 import NotificationPreferences from "@/components/NotificationPreferences";
+import WebhookNotificationSettings from "@/components/WebhookNotificationSettings";
+import DensityToggle from "@/components/DensityToggle";
+import ToastPositionSelector from "@/components/ToastPositionSelector";
 import Link from "next/link";
 
 export const metadata: Metadata = {
@@ -24,7 +27,10 @@ export default function SettingsPage() {
       </div>
       <div className="space-y-8">
         <CurrencySettings />
+        <DensityToggle />
         <NotificationPreferences />
+        <WebhookNotificationSettings />
+        <ToastPositionSelector />
       </div>
     </main>
   );

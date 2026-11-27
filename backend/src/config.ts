@@ -3,6 +3,7 @@ import { z } from 'zod';
 const envSchema = z.object({
   PORT: z.string().regex(/^\d+$/, 'PORT must be a valid number').default('3001'),
   RPC_URL: z.string().url('RPC_URL must be a valid URL'),
+  HORIZON_URL: z.string().url('HORIZON_URL must be a valid URL').optional(),
   CONTRACT_ID: z.string().min(1, 'CONTRACT_ID is required'),
   NEXT_PUBLIC_NETWORK: z.enum(['testnet', 'mainnet']).default('testnet'),
   // Rate limiting (optional with defaults)
@@ -37,6 +38,29 @@ const envSchema = z.object({
     .default('300000'),
   // JWT secret (min 32 chars recommended)
   JWT_SECRET: z.string().min(16, 'JWT_SECRET must be at least 16 characters').optional(),
+  /**
+   * JSON array of versioned JWT signing keys for key rotation without
+   * invalidating active sessions. Each entry is an object with:
+   *   { "kid": "<version-id>", "secret": "<min-32-char-secret>", "validUntil"?: <unix-epoch-ms> }
+   *
+   * The first key in the array is used to sign new tokens. All keys in the
+   * array (subject to their optional validUntil expiry) are accepted when
+   * verifying incoming tokens.
+   *
+   * When JWT_KEYS is set it takes precedence over JWT_SECRET. The JWT_SECRET
+   * value is used as a fallback single key (kid="v1") when JWT_KEYS is absent.
+   *
+   * Example (JSON-encoded environment variable):
+   *   JWT_KEYS='[{"kid":"v2","secret":"new-secret-min-32-chars-long!!!"},{"kid":"v1","secret":"old-secret-min-32-chars-long!!!","validUntil":1700000000000}]'
+   */
+  JWT_KEYS: z.string().optional(),
+  /**
+   * Grace period in milliseconds for old key versions after rotation.
+   * Keys without an explicit validUntil are valid for this duration after a
+   * new key is added. Defaults to 7 days (604800000 ms).
+   * @default 604800000
+   */
+  JWT_KEY_GRACE_MS: z.string().regex(/^\d+$/, 'JWT_KEY_GRACE_MS must be a number').default('604800000'),
   /** Access token TTL in milliseconds. @default 900000 (15 min) */
   ACCESS_TTL_MS: z.string().regex(/^\d+$/, 'ACCESS_TTL_MS must be a number').default('900000'),
   /** Refresh token TTL in milliseconds. @default 604800000 (7 days) */
@@ -51,6 +75,14 @@ const envSchema = z.object({
     .string()
     .regex(/^\d+$/, 'HEALTH_FACTOR_CRIT must be a number')
     .default('10000'),
+  /**
+   * Interval in milliseconds between health factor job runs.
+   * @default 300000 (5 minutes)
+   */
+  HEALTH_FACTOR_JOB_INTERVAL_MS: z
+    .string()
+    .regex(/^\d+$/, 'HEALTH_FACTOR_JOB_INTERVAL_MS must be a number')
+    .default('300000'),
   // Node environment
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   // Frontend URL for CORS
@@ -88,9 +120,24 @@ const envSchema = z.object({
     .default('10000')
     .refine((v) => parseInt(v, 10) >= 1000, {
       message: 'SHUTDOWN_TIMEOUT_MS must be at least 1000 ms',
-    }),
+    })
+    .transform((v) => parseInt(v, 10)),
   // Audit log directory path
   AUDIT_LOG_DIR: z.string().optional(),
+  // Comma-separated list of additional field names to redact from audit log bodies.
+  // Merged with the built-in redact list (password, national_id, phone, etc.).
+  // Example: "ssn,dob,card_number"
+  // Optional.
+  AUDIT_REDACT_FIELDS: z.string().optional(),
+  // Log level for the application logger
+  LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
+  // Log rotation: maximum number of log files to keep (7-day retention = 7 files for daily rotation)
+  LOG_MAX_FILES: z.string().regex(/^\d+$/, 'LOG_MAX_FILES must be a number').default('7'),
+  // Log rotation: maximum size of a single log file before rotation (e.g., "10m")
+  LOG_MAX_SIZE: z.string().default('10m'),
+  /** Optional bearer token protecting the Prometheus `/metrics` endpoint.
+   *  When unset, `/metrics` remains unauthenticated (dev/local only). */
+  METRICS_TOKEN: z.string().optional(),
   // Optional PostgreSQL connection URL; falls back to SQLite when unset.
   DATABASE_URL: z
     .string()
@@ -154,3 +201,6 @@ if (parsed.data.NODE_ENV === 'production') {
 }
 
 export const config = parsed.data;
+
+/** Graceful shutdown drain timeout in milliseconds (parsed from SHUTDOWN_TIMEOUT_MS). */
+export const SHUTDOWN_TIMEOUT_MS: number = config.SHUTDOWN_TIMEOUT_MS;

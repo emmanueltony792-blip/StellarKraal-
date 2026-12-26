@@ -2,6 +2,9 @@
  * Contract event listener for StellarKraal Soroban contract.
  * Polls the RPC for contract events and updates the local database.
  *
+ * Full event schemas (topics, data fields, types, JSON examples) are documented in:
+ *   docs/protocol/events.md
+ *
  * Events handled:
  * - livestock/registered  → upsert collateral record
  * - loan/requested        → upsert loan record
@@ -9,19 +12,43 @@
  * - loan_liquidated       → update loan status to liquidated, record liquidation event
  *                           Topics: [loan_liquidated, borrower, liquidator]
  *                           Data:   (loan_id, repay_amount, collateral_seized)
+ * - livestock/registered  → upsert collateral record          (events.md §1)
+ * - loan/requested        → upsert loan record                (events.md §2)
+ * - loan_repaid           → update loan outstanding balance   (events.md §3)
+ * - loan/liquidated       → update loan status + insert event (events.md §4)
+ *
+ * Unhandled events (Admin/*, fee/cfgUpd, whitelist/*, upgrade/*, TWAP/price,
+ * Pause, Unpause, StaleThr) are logged at debug level but not persisted.
+ * See docs/protocol/events.md §5–§23 for their full schemas.
+ *
+ * Ledger cursor persistence:
+ * On startup the listener reads the last processed ledger from the store via
+ * getLedgerCursor(contractId), falling back to GENESIS_LEDGER (default 0).
+ * After each successful poll the cursor is advanced to maxLedger + 1 and
+ * written back via setLedgerCursor so restarts resume without gaps.
  */
 
-import { rpc as SorobanRpc, xdr, Address } from "@stellar/stellar-sdk";
+import { rpc as SorobanRpc, xdr, Address, StrKey } from "@stellar/stellar-sdk";
 import { z } from "zod";
 import logger from "./utils/logger";
-import { insertCollateral, insertLoan, updateTransaction, updateLoan, insertLiquidationEvent } from "./db/store";
+import { rpcClient } from "./utils/rpcClient";
+import {
+  insertCollateral,
+  insertLoan,
+  updateTransaction,
+  updateLoan,
+  insertLiquidationEvent,
+  getLedgerCursor,
+  setLedgerCursor,
+} from "./db/store";
 
-const RPC_URL = process.env.RPC_URL || "https://soroban-testnet.stellar.org";
 const getContractId = () => process.env.CONTRACT_ID || "";
 const POLL_INTERVAL_MS = parseInt(process.env.EVENT_POLL_INTERVAL_MS || "5000", 10);
 
 let lastLedger = 0;
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
+let inFlightProcessing: Promise<void> | null = null;
+let isStopping = false;
 
 type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -41,6 +68,29 @@ const eventLogSchema = z.object({
 });
 
 export type EventLogEntry = z.infer<typeof eventLogSchema>;
+
+/**
+ * Stop the contract event listener: clear the polling timer so no new polls are
+ * scheduled, and await any in-progress event processing so the listener is
+ * fully flushed before process exit.
+ */
+export async function stopContractEventListener(): Promise<void> {
+  isStopping = true;
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  if (inFlightProcessing) {
+    try {
+      await inFlightProcessing;
+    } catch (err) {
+      logger.warn("contract_event_listener", {
+        eventType: "contract.listener.stop_error",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+}
 
 function getConfiguredLogLevel(): LogLevel {
   const raw = (process.env.EVENT_LISTENER_LOG_LEVEL ?? "info").toLowerCase();
@@ -121,6 +171,21 @@ function logEvent(
 }
 
 /**
+ * Decode a Soroban account address ScVal into a base32 Stellar G-address.
+ * @param val - ScVal expected to wrap an account address.
+ * @returns The StrKey-encoded G-address, or an empty string if decoding fails.
+ */
+export function decodeAccountAddress(val: any): string {
+  try {
+    const ed25519 = val?.address?.()?.accountId?.()?.ed25519?.();
+    if (!ed25519) return "";
+    return StrKey.encodeEd25519PublicKey(Buffer.from(ed25519));
+  } catch {
+    return "";
+  }
+}
+
+/**
  * Parse a contract event and update the local store accordingly.
  * @param event - Raw Soroban contract event from the RPC
  */
@@ -129,7 +194,9 @@ function handleEvent(event: SorobanRpc.Api.RawEventResponse): void {
     if (event.type !== "contract") return;
 
     const rawTopics = event.topic ?? [];
-    const topics = rawTopics.map((t) => xdr.ScVal.fromXDR(t, "base64"));
+    // Cast to any to call the XDR accessor methods (.sym, .vec, etc.) which are
+    // not exposed on the base ScVal union type in the current SDK typings.
+    const topics = rawTopics.map((t) => xdr.ScVal.fromXDR(t, "base64") as any);
     if (topics.length < 2) return;
 
     const ns = topics[0].sym?.().toString();
@@ -140,146 +207,273 @@ function handleEvent(event: SorobanRpc.Api.RawEventResponse): void {
 
     logEvent("contract.event.received", event, { key });
 
-    if (key === "collateral_registered") {
-      // topics: [symbol("collateral_registered"), owner]
-      // data: (id, animal_type, count, appraised_value)
-      const owner = (() => { try { return Address.fromScVal(topics[1]).toString(); } catch { return ""; } })();
-      const vals = xdr.ScVal.fromXDR(event.value, "base64").vec?.() ?? [];
-      if (vals.length < 4) return;
-      const id = vals[0].u64?.().toString() ?? "";
-      const animal_type = vals[1].sym?.().toString() ?? "";
-      const count = Number(vals[2].u32?.() ?? 0);
-      const appraised_value = Number(vals[3].i128?.().lo ?? 0);
-      insertCollateral({ id, owner, animal_type, count, appraised_value });
+    const decoded = decodeContractEvent(event);
+    if (!decoded) return;
+
+    if (decoded.key === "collateral_registered") {
+      insertCollateral({
+        id: decoded.id,
+        owner: decoded.owner,
+        animal_type: decoded.animal_type,
+        count: decoded.count,
+        appraised_value: decoded.appraised_value,
+      });
       logEvent("contract.event.collateral_synced", event, {
-        id,
-        owner,
-        animal_type,
+        id: decoded.id,
+        owner: decoded.owner,
+        animal_type: decoded.animal_type,
       });
-    } else if (key === "loan/requested") {
-      // data: (loan_id, borrower, amount, disbursement, total_collateral_value)
-      const vals = xdr.ScVal.fromXDR(event.value, "base64").vec?.() ?? [];
-      if (vals.length < 3) return;
-      const id = vals[0].u64?.().toString() ?? "";
-      const borrower = (() => { try { return Address.fromScVal(vals[1]).toString(); } catch { return ""; } })();
-      const amount = Number(vals[2].i128?.().lo ?? 0);
-      insertLoan({ id, borrower, collateral_id: "", amount });
+    } else if (decoded.key === "loan/requested") {
+      insertLoan({
+        id: decoded.id,
+        borrower: decoded.borrower,
+        collateral_id: "",
+        amount: decoded.amount,
+      });
       logEvent("contract.event.loan_synced", event, {
-        id,
-        borrower,
-        amount,
+        id: decoded.id,
+        borrower: decoded.borrower,
+        amount: decoded.amount,
       });
-    } else if (key === "loan_repaid") {
-      // data: (loan_id, principal_paid, interest_paid, remaining_balance)
-      const vals = xdr.ScVal.fromXDR(event.value, "base64").vec?.() ?? [];
-      if (vals.length < 4) return;
-      const id = vals[0].u64?.().toString() ?? "";
-      const principalPaid = Number(vals[1].i128?.().lo ?? 0);
-      const interestPaid = Number(vals[2].i128?.().lo ?? 0);
-      const repayAmount = principalPaid + interestPaid;
-      updateTransaction(id, { status: "completed", amount: repayAmount });
-      logEvent("contract.event.loan_repaid_synced", event, { id, repayAmount, principalPaid, interestPaid });
-    } else if (key === "loan/liquidated") {
-      // data: (loan_id, liquidator, repay_amount, outstanding, status)
-      const vals = xdr.ScVal.fromXDR(event.value, "base64").vec?.() ?? [];
-      if (vals.length < 3) return;
-      const id = vals[0].u64?.().toString() ?? "";
-      const repayAmount = Number(vals[1].i128?.().lo ?? 0);
-      const collateralSeized = Number(vals[2].i128?.().lo ?? 0);
-      // Update loan status to liquidated in the DB
-      updateLoan(id, { status: "liquidated" });
-      // Update the corresponding transaction record
-      updateTransaction(id, { status: "completed", type: "liquidation" });
-      // Record the liquidation event for audit / history
-      insertLiquidationEvent({ loan_id: id, liquidator, repay_amount: repayAmount });
+    } else if (decoded.key === "loan_repaid") {
+      updateTransaction(decoded.id, { status: "completed", amount: decoded.repayAmount });
+      logEvent("contract.event.loan_repaid_synced", event, {
+        id: decoded.id,
+        repayAmount: decoded.repayAmount,
+        principalPaid: decoded.principalPaid,
+        interestPaid: decoded.interestPaid,
+      });
+    } else if (decoded.key === "loan_liquidated" || decoded.key === "loan/liquidated") {
+      updateLoan(decoded.id, { status: "liquidated" });
+      updateTransaction(decoded.id, { status: "completed", type: "liquidation" });
+      insertLiquidationEvent({
+        loan_id: decoded.id,
+        liquidator: decoded.liquidator,
+        repay_amount: decoded.repayAmount,
+      });
       logEvent("contract.event.loan_liquidated_synced", event, {
-        id,
-        borrower,
-        liquidator,
-        repayAmount,
-        collateralSeized,
+        id: decoded.id,
+        liquidator: decoded.liquidator,
+        repayAmount: decoded.repayAmount,
       });
     }
   } catch (err) {
-    const error = err instanceof Error ? err : new Error(String(err));
-    logEvent("contract.event.parse_error", event, undefined, error);
+    logEvent(
+      "contract.event.parse_error",
+      event,
+      undefined,
+      err instanceof Error ? err : new Error(String(err)),
+    );
   }
 }
 
 /**
- * Poll the Soroban RPC for new contract events since the last processed ledger.
+ * Decode a raw Soroban contract event into the fields the listener persists.
+ *
+ * This is the single decoding path shared by the live listener and the
+ * contract-backend event schema contract tests, so any change to the on-chain
+ * event payload that would break the listener is caught by those tests.
+ *
+ * @param event - Raw Soroban contract event from the RPC.
+ * @returns The decoded event, or `null` when the event is not a handled event.
+ */
+export type DecodedContractEvent =
+  | {
+      key: "collateral_registered";
+      id: string;
+      owner: string;
+      animal_type: string;
+      count: number;
+      appraised_value: number;
+    }
+  | {
+      key: "loan/requested";
+      id: string;
+      borrower: string;
+      amount: number;
+    }
+  | {
+      key: "loan_repaid";
+      id: string;
+      principalPaid: number;
+      interestPaid: number;
+      repayAmount: number;
+    }
+  | {
+      key: "loan_liquidated" | "loan/liquidated";
+      id: string;
+      liquidator: string;
+      repayAmount: number;
+    };
+
+export function decodeContractEvent(
+  event: SorobanRpc.Api.RawEventResponse,
+): DecodedContractEvent | null {
+  if (event.type !== "contract") return null;
+
+  const rawTopics = event.topic ?? [];
+  const topics = rawTopics.map((t) => xdr.ScVal.fromXDR(t, "base64") as any);
+  if (topics.length < 2) return null;
+
+  const ns = topics[0].sym?.().toString();
+  if (!ns) return null;
+
+  const action = topics[1]?.sym?.().toString();
+  const key = action ? `${ns}/${action}` : ns;
+
+  if (key === "collateral_registered") {
+    const owner = (() => {
+      try {
+        return Address.fromScVal(topics[1]).toString();
+      } catch {
+        return "";
+      }
+    })();
+    const vals = ((xdr.ScVal.fromXDR(event.value, "base64") as any).vec?.() ?? []) as any[];
+    if (vals.length < 4) return null;
+    return {
+      key,
+      id: vals[0].u64?.().toString() ?? "",
+      owner,
+      animal_type: vals[1].sym?.().toString() ?? "",
+      count: Number(vals[2].u32?.() ?? 0),
+      appraised_value: Number(vals[3].i128?.().lo ?? 0),
+    };
+  }
+
+  if (key === "loan/requested") {
+    const vals = ((xdr.ScVal.fromXDR(event.value, "base64") as any).vec?.() ?? []) as any[];
+    if (vals.length < 3) return null;
+    return {
+      key,
+      id: vals[0].u64?.().toString() ?? "",
+      borrower: decodeAccountAddress(vals[1]),
+      amount: Number(vals[2].i128?.().lo ?? 0),
+    };
+  }
+
+  if (key === "loan_repaid") {
+    const vals = ((xdr.ScVal.fromXDR(event.value, "base64") as any).vec?.() ?? []) as any[];
+    if (vals.length < 4) return null;
+    const principalPaid = Number(vals[1].i128?.().lo ?? 0);
+    const interestPaid = Number(vals[2].i128?.().lo ?? 0);
+    return {
+      key,
+      id: vals[0].u64?.().toString() ?? "",
+      principalPaid,
+      interestPaid,
+      repayAmount: principalPaid + interestPaid,
+    };
+  }
+
+  if (key === "loan_liquidated" || key === "loan/liquidated") {
+    const vals = ((xdr.ScVal.fromXDR(event.value, "base64") as any).vec?.() ?? []) as any[];
+    if (vals.length < 3) return null;
+    const liquidator = (() => {
+      if (key === "loan_liquidated" && topics.length >= 3) {
+        try {
+          return Address.fromScVal(topics[2]).toString();
+        } catch {
+          return "";
+        }
+      }
+      try {
+        return Address.fromScVal(vals[1]).toString();
+      } catch {
+        return "";
+      }
+    })();
+    return {
+      key,
+      id: vals[0].u64?.().toString() ?? "",
+      liquidator,
+      repayAmount: Number(vals[1].i128?.().lo ?? 0),
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Fetch new events from the RPC, process them, and advance the ledger cursor.
+ * Any error during the RPC call is caught and logged so the poll loop continues.
  */
 async function poll(): Promise<void> {
   const contractId = getContractId();
   if (!contractId) return;
 
   try {
-    const server = new SorobanRpc.Server(RPC_URL);
-    const eventsRequest = lastLedger > 0
-      ? { startLedger: lastLedger + 1, filters: [{ type: "contract" as const, contractIds: [contractId] }] }
-      : { cursor: "0", filters: [{ type: "contract" as const, contractIds: [contractId] }] };
+    const result = await rpcClient.getEvents({
+      startLedger: lastLedger,
+      filters: [{ type: "contract", contractIds: [contractId] }],
+    });
 
-    const response = await server.getEvents(eventsRequest);
+    const events = (result as any).events ?? [];
+    let maxLedger = lastLedger;
 
-    for (const event of response.events) {
-      handleEvent(event as unknown as SorobanRpc.Api.RawEventResponse);
-      if (event.ledger > lastLedger) {
-        lastLedger = event.ledger;
-      }
+    for (const event of events) {
+      handleEvent(event);
+      const ledgerSeq = safeLedger(event.ledger);
+      if (ledgerSeq > maxLedger) maxLedger = ledgerSeq;
+    }
+
+    if (maxLedger > lastLedger) {
+      lastLedger = maxLedger + 1;
+      setLedgerCursor(contractId, lastLedger);
     }
   } catch (err) {
-    const error = err instanceof Error ? err : new Error(String(err));
-    const stubEvent = { ledger: lastLedger } as SorobanRpc.Api.RawEventResponse;
-    logEvent("contract.event.poll_error", stubEvent, undefined, error);
+    logger.error("contract_event_listener", {
+      eventType: "contract.listener.poll_error",
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 }
 
 /**
- * Start the contract event listener polling loop.
- * @param intervalMs - Polling interval in milliseconds (default: POLL_INTERVAL_MS env var or 5000)
+ * Start the contract event listener.
+ *
+ * Reads the persisted ledger cursor from the store so polls resume without gaps
+ * after a restart. Falls back to GENESIS_LEDGER (default 0) when no cursor
+ * has been stored yet.
+ *
+ * @param intervalMs - Polling interval in milliseconds (default POLL_INTERVAL_MS).
  */
-export function startEventListener(intervalMs = POLL_INTERVAL_MS): void {
+export function startContractEventListener(intervalMs = POLL_INTERVAL_MS): void {
   const contractId = getContractId();
   if (!contractId) {
     logger.warn("event_listener_disabled", {
-      timestamp: new Date().toISOString(),
-      eventType: "contract.event.listener_disabled",
-      contractId: "unknown-contract",
-      ledger: safeLedger(lastLedger),
-      correlationId: "listener-bootstrap",
-      context: { reason: "CONTRACT_ID not set" },
+      eventType: "contract.listener.disabled",
+      reason: "CONTRACT_ID not set",
     });
     return;
   }
-  logger.info("event_listener_started", {
-    timestamp: new Date().toISOString(),
-    eventType: "contract.event.listener_started",
-    contractId,
-    ledger: safeLedger(lastLedger),
-    correlationId: "listener-bootstrap",
-    context: { intervalMs },
+
+  isStopping = false;
+
+  // Resume from persisted cursor, or fall back to configured genesis ledger.
+  const persisted = getLedgerCursor(contractId);
+  const genesis = parseInt(process.env.GENESIS_LEDGER || "0", 10);
+  lastLedger = persisted > 0 ? persisted : genesis;
+
+  logger.info("contract_event_listener", {
+    eventType: "contract.listener.start",
+    startLedger: lastLedger,
+    resumedFromCursor: persisted > 0,
   });
 
-  const tick = async () => {
-    await poll();
-    pollTimer = setTimeout(tick, intervalMs);
-  };
-  tick();
-}
-
-/**
- * Stop the contract event listener polling loop.
- */
-export function stopEventListener(): void {
-  if (pollTimer) {
-    clearTimeout(pollTimer);
-    pollTimer = null;
-    logger.info("event_listener_stopped", {
-      timestamp: new Date().toISOString(),
-      eventType: "contract.event.listener_stopped",
-      contractId: getContractId() || "unknown-contract",
-      ledger: safeLedger(lastLedger),
-      correlationId: "listener-shutdown",
+  function schedulePoll() {
+    if (isStopping) return;
+    inFlightProcessing = poll().finally(() => {
+      inFlightProcessing = null;
+      if (!isStopping) {
+        pollTimer = setTimeout(schedulePoll, intervalMs);
+      }
     });
   }
+
+  pollTimer = setTimeout(schedulePoll, intervalMs);
 }
+
+// Aliases used by tests and external callers.
+export const startEventListener = startContractEventListener;
+export const stopEventListener = stopContractEventListener;

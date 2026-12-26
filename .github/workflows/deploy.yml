@@ -1,31 +1,256 @@
-name: Deploy with Blue-Green Strategy
+name: Deploy
 
+# Single reusable deploy workflow (issue #1746). Consolidates the former
+# deploy.yml, deploy-staging.yml and deploy-production.yml into one
+# workflow that takes an `environment` input.
+#
+# Callers:
+#   - .github/workflows/deploy-staging.yml    (push to main → staging)
+#   - .github/workflows/deploy-production.yml (after staging → production)
+#
+# Concurrency (issue #1502): group runs by environment/ref. Production and
+# staging deploys are NEVER cancelled (cancel-in-progress: false) to prevent
+# partial ECS deploys — a queued run waits for the in-progress one to finish.
 on:
-  push:
-    branches:
-      - main
+  workflow_call:
+    inputs:
+      environment:
+        description: 'Target environment (staging or production)'
+        required: true
+        type: string
+      image_digest:
+        description: 'Immutable GHCR digest to deploy (sha256:...). Resolved from the main tag when omitted.'
+        required: false
+        type: string
+        default: ''
+    secrets:
+      AWS_DEPLOY_ROLE_ARN:
+        required: true
+      SLACK_WEBHOOK_URL:
+        required: false
+
+concurrency:
+  group: deploy-${{ inputs.environment }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+      ECS_SERVICE: ${{ inputs.environment == 'production' && (vars.ECS_PRODUCTION_SERVICE || vars.ECS_SERVICE) || vars.ECS_SERVICE }}
+      ECS_TASK_DEFINITION: ${{ inputs.environment == 'production' && (vars.ECS_PRODUCTION_TASK_DEFINITION || vars.ECS_TASK_DEFINITION) || vars.ECS_TASK_DEFINITION }}
+      CONTAINER_NAME: ${{ vars.ECS_CONTAINER_NAME }}
+      BACKEND_IMAGE: ghcr.io/${{ github.repository_owner }}/stellarkraal-backend
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Deploy to blue environment
+      - name: Resolve image digest
+        id: image
+        env:
+          REQUESTED_DIGEST: ${{ inputs.image_digest }}
         run: |
-          # Deploy new version to blue
-          echo "Deploying to blue environment"
-          # Health check
-          echo "Health check passed"
-          # Switch traffic to blue
-          echo "Traffic switched to blue"
-          # Keep green for 30 minutes
-          sleep 1800
-          # Remove green
-          echo "Green environment removed"
+          set -euo pipefail
+          digest="$REQUESTED_DIGEST"
+          if [ -z "$digest" ]; then
+            digest=$(docker buildx imagetools inspect "$BACKEND_IMAGE:main" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          fi
+          case "$digest" in sha256:*) ;; *) echo 'image_digest must be a sha256 digest'; exit 1 ;; esac
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "image=$BACKEND_IMAGE@$digest" >> "$GITHUB_OUTPUT"
 
-      - name: Rollback if needed
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download current task definition
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition "$ECS_TASK_DEFINITION" \
+            --query taskDefinition > task-definition.json
+
+      - name: Render digest-pinned task definition
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          image: ${{ steps.image.outputs.image }}
+
+      - name: Record deployment start time
+        id: start-time
+        run: echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy to ECS and wait for stability
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
+
+      - name: Production smoke check
+        if: ${{ inputs.environment == 'production' }}
+        env:
+          HEALTHCHECK_URL: ${{ vars.PRODUCTION_HEALTHCHECK_URL }}
+        run: |
+          set -euo pipefail
+          test -n "$HEALTHCHECK_URL"
+          curl --fail --silent --show-error --retry 5 --retry-delay 10 --max-time 20 "$HEALTHCHECK_URL" >/dev/null
+
+      - name: Notify Slack — deployment started
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            echo "SLACK_WEBHOOK_URL not set; skipping notification"
+            exit 0
+          fi
+          curl -sS -X POST -H 'Content-type: application/json' \
+            --data "{
+              \"text\": \":rocket: *Deployment started* — ${{ github.repository }}\",
+              \"attachments\": [{
+                \"color\": \"#439FE0\",
+                \"fields\": [
+                  {\"title\": \"Environment\",   \"value\": \"production\",                              \"short\": true},
+                  {\"title\": \"Image tag\",      \"value\": \"${{ github.sha }}\",                      \"short\": true},
+                  {\"title\": \"Triggered by\",   \"value\": \"${{ github.actor }}\",                    \"short\": true},
+                  {\"title\": \"Workflow run\",   \"value\": \"<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View run>\", \"short\": true}
+                ]
+              }]
+            }" \
+            "$SLACK_WEBHOOK_URL"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" .
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          echo "image=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+          # Capture the pushed digest so cosign can sign/verify a precise ref.
+          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" | cut -d@ -f2)
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: 'v2.4.1'
+
+      # Sign the image that this workflow will deploy. cosign reads the ECR
+      # credentials populated by amazon-ecr-login above to push the signature.
+      - name: Sign ECR image with GitHub OIDC
+        env:
+          IMAGE: ${{ steps.build-image.outputs.image }}
+          DIGEST: ${{ steps.build-image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes "$IMAGE@$DIGEST"
+
+      # Refuse to deploy if the image was not signed by this workflow's OIDC
+      # identity. This proves the image was built in CI and not tampered with.
+      - name: Verify image signature before deploying
+        env:
+          IMAGE: ${{ steps.build-image.outputs.image }}
+          DIGEST: ${{ steps.build-image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign verify "$IMAGE@$DIGEST" \
+            --certificate-identity-regexp "https://github\.com/${{ github.repository }}/.github/workflows/deploy\.yml@.*" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+      - name: Download current task definition
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition "${{ secrets.ECS_TASK_DEFINITION }}" \
+            --query taskDefinition > task-definition.json
+
+      - name: Render new task definition with image digest
+        id: render-task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ secrets.ECS_CONTAINER_NAME }}
+          image: ${{ steps.build-image.outputs.image }}
+
+      - name: Record deployment start time
+        id: start-time
+        run: echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy to ECS Fargate
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render-task-def.outputs.task-definition }}
+          service: ${{ secrets.ECS_SERVICE }}
+          cluster: ${{ secrets.ECS_CLUSTER }}
+          wait-for-service-stability: true
+
+      - name: Notify Slack — deployment succeeded
+        if: success()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            echo "SLACK_WEBHOOK_URL not set; skipping notification"
+            exit 0
+          fi
+          DURATION=$(( $(date +%s) - ${{ steps.start-time.outputs.start }} ))
+          curl -sS -X POST -H 'Content-type: application/json' \
+            --data "{
+              \"text\": \":white_check_mark: *Deployment succeeded* — ${{ github.repository }}\",
+              \"attachments\": [{
+                \"color\": \"good\",
+                \"fields\": [
+                  {\"title\": \"Environment\",        \"value\": \"production\",                              \"short\": true},
+                  {\"title\": \"Image tag\",           \"value\": \"${{ github.sha }}\",                      \"short\": true},
+                  {\"title\": \"Duration\",            \"value\": \"${DURATION}s\",                            \"short\": true},
+                  {\"title\": \"Health check\",        \"value\": \"passed\",                                  \"short\": true},
+                  {\"title\": \"Workflow run\",        \"value\": \"<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View run>\", \"short\": false}
+                ]
+              }]
+            }" \
+            "$SLACK_WEBHOOK_URL"
+
+      - name: Notify Slack on failure
         if: failure()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
         run: |
-          echo "Rolling back to green"
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            echo "SLACK_WEBHOOK_URL not set; skipping notification"
+            exit 0
+          fi
+          curl -sS -X POST -H 'Content-type: application/json' \
+            --data "{
+              \"text\": \":x: *Deployment failed* — ${{ github.repository }}\",
+              \"attachments\": [{
+                \"color\": \"danger\",
+                \"fields\": [
+                  {\"title\": \"Environment\",   \"value\": \"production\",  \"short\": true},
+                  {\"title\": \"Image tag\",      \"value\": \"${{ github.sha }}\",  \"short\": true},
+                  {\"title\": \"Triggered by\",   \"value\": \"${{ github.actor }}\",  \"short\": true},
+                  {\"title\": \"Failed run\",     \"value\": \"<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View run>\", \"short\": false}
+                ]
+              }]
+            }" \
+            "$SLACK_WEBHOOK_URL"

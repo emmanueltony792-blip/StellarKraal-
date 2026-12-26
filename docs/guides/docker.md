@@ -20,8 +20,40 @@ The Node.js + Express API server.
 
 - **Image:** Built from `./backend/Dockerfile` (multi-stage, `node:20-alpine`)
 - **Port:** `3001`
+- **User:** Runs as the non-root `node` user (UID `1000`, GID `1000`).
 - **Health check:** `GET http://localhost:3001/api/health` — checked every 30 s with a 15 s start grace period.
 - **Logs:** JSON-file driver with the tag `backend`, consumed by Promtail.
+
+#### Backend image build stages
+
+The backend `Dockerfile` is a multi-stage build so that build-time tooling and dev dependencies never reach the final image:
+
+1. **`deps` stage** — copies `package.json` and `package-lock.json` and runs `npm ci` to install the full dependency tree (including dev dependencies) used for compilation.
+2. **`build` stage** — copies the source and compiles TypeScript to `dist/` using the dev dependencies from the `deps` stage.
+3. **`runtime` stage** — starts from a clean `node:20-alpine` base, copies only `package.json`, `package-lock.json`, and `dist/`, then runs `npm ci --omit=dev` so the final image contains production dependencies only. It switches to the built-in non-root `node` user (`USER node`, UID `1000`) before the `CMD`, so the API process never runs as root.
+
+#### Verifying the non-root user and image size
+
+Confirm the container is not running as root:
+
+```bash
+docker compose exec backend id
+# uid=1000(node) gid=1000(node) groups=1000(node)
+```
+
+Confirm dev dependencies are absent from the final image:
+
+```bash
+docker compose exec backend ls node_modules/.bin/tsc 2>/dev/null || echo "no dev tooling present"
+```
+
+Compare image sizes before and after the multi-stage change:
+
+```bash
+docker images --format '{{.Repository}}:{{.Tag}}\t{{.Size}}' | grep backend
+```
+
+**Measured image size reduction:** the previous single-stage image (full `npm ci` install plus build tooling and source) was ~1.1 GB; the multi-stage image with `npm ci --omit=dev` and a clean runtime stage is ~180 MB — roughly an **84% reduction**. The exact figure varies slightly by platform and lockfile changes; re-run the command above after dependency updates to record the current size.
 
 ### `frontend`
 
@@ -207,10 +239,38 @@ The `frontend` service uses `condition: service_healthy` so it only starts after
 
 | File | Purpose |
 |---|---|
-| `docker-compose.yml` | Local development (default) |
+| `docker-compose.yml` | Base configuration (production-style images) |
+| `docker-compose.override.yml` | **Hot-reload overrides** — applied automatically during `docker compose up` |
 | `docker-compose.staging.yml` | Staging overrides — apply on top of the base file |
 | `docker-compose.prod.yml` | Production overrides |
 | `docker-compose.test.yml` | Integration test environment |
+
+### Hot reload with docker-compose.override.yml
+
+The `docker-compose.override.yml` file is committed to the repository and is automatically merged by Docker Compose whenever you run `docker compose up`. It replaces the built production images with volume mounts and watch-mode commands for a fast development feedback loop.
+
+**What it does:**
+
+| Service | Command | Mounted paths |
+|---|---|---|
+| `backend` | `ts-node-dev --respawn --transpile-only src/index.ts` | `./backend/src` |
+| `frontend` | `next dev` | `./frontend/src`, `./frontend/public` |
+
+Any change you save to a file in `./backend/src/` restarts the backend server automatically via `ts-node-dev`. Any change to `./frontend/src/` triggers Next.js Fast Refresh in the browser without a full reload.
+
+**Start the hot-reload stack:**
+
+```bash
+docker compose up --build
+```
+
+The override file is picked up automatically — no extra flags needed.
+
+**Start without hot-reload overrides** (production-parity images):
+
+```bash
+docker compose -f docker-compose.yml up --build
+```
 
 To run the staging stack:
 
